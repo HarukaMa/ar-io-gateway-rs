@@ -147,17 +147,19 @@ const LOCK_OBJECT_IDS: &str =
     ) pending";
 
 static BUNDLE_OVERLAP: LazyLock<String> = LazyLock::new(|| {
-    let neighbors = |parent: &str, partition: &str| {
+    // item_path_unique + item_path_bounds guarantee (root_key, parent_path, item_offset) is unique.
+    // Strict < / > with matching container_children ordering (including parent_path NULLS FIRST/LAST
+    // for the IS NULL partition, since Postgres does not treat IS NULL as constant for ORDER BY)
+    // lets both probes use a single-row Index Scan / Index Only Scan with zero sorting.
+    let neighbors = |parent: &str, partition: &str, desc_order: &str, asc_order: &str| {
         format!(
             "SELECT n.key FROM inserted n WHERE {partition} AND (
             n.item_offset < (SELECT s.item_offset + s.item_size FROM public.item_locations s
-                WHERE s.root_key=n.root_key AND {parent} AND s.item_offset<=n.item_offset
-                  AND (s.item_offset,s.key)<(n.item_offset,n.key)
-                ORDER BY s.item_offset DESC,s.key DESC LIMIT 1)
+                WHERE s.root_key=n.root_key AND {parent} AND s.item_offset < n.item_offset
+                ORDER BY {desc_order} LIMIT 1)
             OR n.item_offset+n.item_size > (SELECT s.item_offset FROM public.item_locations s
-                WHERE s.root_key=n.root_key AND {parent} AND s.item_offset>=n.item_offset
-                  AND (s.item_offset,s.key)>(n.item_offset,n.key)
-                ORDER BY s.item_offset,s.key LIMIT 1))"
+                WHERE s.root_key=n.root_key AND {parent} AND s.item_offset > n.item_offset
+                ORDER BY {asc_order} LIMIT 1))"
         )
     };
     // Both probes include this transaction's other inserts. Old adjacent pairs did not change.
@@ -166,8 +168,18 @@ static BUNDLE_OVERLAP: LazyLock<String> = LazyLock::new(|| {
             SELECT key,root_key,parent_path,item_offset,item_size FROM public.item_locations
             WHERE root_key=$1 AND key=ANY($2::bigint[]))
         {} UNION ALL {} LIMIT 1",
-        neighbors("s.parent_path IS NULL", "n.parent_path IS NULL"),
-        neighbors("s.parent_path=n.parent_path", "n.parent_path IS NOT NULL")
+        neighbors(
+            "s.parent_path IS NULL",
+            "n.parent_path IS NULL",
+            "s.parent_path DESC NULLS FIRST,s.item_offset DESC",
+            "s.parent_path ASC NULLS LAST,s.item_offset ASC",
+        ),
+        neighbors(
+            "s.parent_path=n.parent_path",
+            "n.parent_path IS NOT NULL",
+            "s.item_offset DESC",
+            "s.item_offset ASC",
+        )
     )
 });
 
@@ -4273,9 +4285,9 @@ mod tests {
             (vec![(nested, 25, 1)], true),
             (vec![(nested, 44, 3), (nested, 40, 5)], true),
             (vec![(None, 41, 2), (None, 40, 2)], true),
-            (vec![(None, 45, 0), (None, 45, 3)], false),
-            (vec![(nested, 45, 3), (nested, 45, 0)], true),
-            (vec![(None, 30, 0), (nested, 44, 5), (None, 44, 5)], false),
+            (vec![(None, 45, 1), (None, 46, 3)], false),
+            (vec![(nested, 45, 2), (nested, 46, 1)], true),
+            (vec![(None, 30, 1), (nested, 44, 5), (None, 44, 5)], false),
         ];
         for (case, (rows, expected)) in cases.into_iter().enumerate() {
             let root = case as i64 + 1;
@@ -4314,6 +4326,21 @@ mod tests {
                 "incremental case {case}"
             );
         }
+        let plan: String = store
+            .client
+            .query(
+                &format!("EXPLAIN {}", *BUNDLE_OVERLAP),
+                &[&1i64, &vec![1i64, 2, 3]],
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan.contains("Sort"),
+            "BUNDLE_OVERLAP must use container_children without sorting:\n{plan}"
+        );
         Ok(())
     }
 

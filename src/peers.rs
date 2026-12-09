@@ -60,7 +60,6 @@ pub(crate) fn chunk_slots(source: &str) -> Result<std::sync::Arc<tokio::sync::Se
 // Background indexing can keep its whole budget busy, so HTTP reads get their own pool.
 static CHUNK_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(192);
 static HTTP_CHUNK_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(192);
-static CHUNK_CAPACITY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 struct ChunkPermit {
     origin: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -71,7 +70,6 @@ impl Drop for ChunkPermit {
     fn drop(&mut self) {
         self.origin.take();
         self.global.take();
-        CHUNK_CAPACITY.notify_waiters();
     }
 }
 
@@ -85,6 +83,7 @@ async fn admit_chunk(
     configured: &[String],
     attempted: &BTreeSet<String>,
 ) -> Result<Option<(String, ChunkPermit)>> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
     let background = in_background();
     let fetches = if background {
         &CHUNK_FETCHES
@@ -92,27 +91,24 @@ async fn admit_chunk(
         &HTTP_CHUNK_FETCHES
     };
     loop {
-        let changed = CHUNK_CAPACITY.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
         let global =
             crate::profiling::measure(crate::profiling::Stage::ChunkGlobalAdmission, async {
                 fetches.acquire().await.context("chunk admission closed")
             })
             .await?;
         let (sources, healthy) = peers.ranked_chunk_sources(offset, configured)?;
-        let mut remaining = false;
+        let mut eligible: Vec<(String, std::sync::Arc<tokio::sync::Semaphore>)> = Vec::new();
         for (index, source) in sources.into_iter().enumerate() {
             // Background work waits for a healthy origin instead of spilling onto sources in
             // failure backoff. Those stay the last resort once every healthy one was tried.
-            if background && index == healthy && remaining {
+            if background && index == healthy && !eligible.is_empty() {
                 break;
             }
             if attempted.contains(&source) {
                 continue;
             }
-            remaining = true;
-            if let Ok(origin) = chunk_slots(&source)?.try_acquire_owned() {
+            let slots = chunk_slots(&source)?;
+            if let Ok(origin) = slots.clone().try_acquire_owned() {
                 return Ok(Some((
                     source,
                     ChunkPermit {
@@ -121,16 +117,50 @@ async fn admit_chunk(
                     },
                 )));
             }
+            if !eligible
+                .iter()
+                .any(|(_, existing)| std::sync::Arc::ptr_eq(existing, &slots))
+            {
+                eligible.push((source, slots));
+            }
         }
         drop(global);
-        if !remaining {
+        if eligible.is_empty() {
             return Ok(None);
         }
-        crate::profiling::measure(crate::profiling::Stage::ChunkOriginAdmission, async {
-            changed.await;
-            Ok(())
-        })
-        .await?;
+        // Wait directly on eligible origin semaphores so releasing one slot wakes a single FIFO
+        // waiter instead of broadcasting to every parked chunk task. Periodically re-rank so
+        // peers leaving backoff or newly discovered peers are picked up.
+        let acquired =
+            crate::profiling::measure(crate::profiling::Stage::ChunkOriginAdmission, async {
+                let mut waits: FuturesUnordered<_> = eligible
+                    .into_iter()
+                    .map(|(source, slots)| async move {
+                        let permit = slots
+                            .acquire_owned()
+                            .await
+                            .context("chunk origin admission closed")?;
+                        Ok::<_, anyhow::Error>((source, permit))
+                    })
+                    .collect();
+                match tokio::time::timeout(Duration::from_secs(1), waits.next()).await {
+                    Ok(Some(result)) => result.map(Some),
+                    Ok(None) | Err(_) => Ok(None),
+                }
+            })
+            .await?;
+        if let Some((source, origin)) = acquired {
+            if let Ok(global) = fetches.try_acquire() {
+                return Ok(Some((
+                    source,
+                    ChunkPermit {
+                        origin: Some(origin),
+                        global: Some(global),
+                    },
+                )));
+            }
+            drop(origin);
+        }
     }
 }
 
