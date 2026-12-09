@@ -1415,7 +1415,11 @@ impl Gateway {
         offset: u128,
         geometry: BlockGeometry,
     ) -> Result<Option<ChunkFetch>> {
-        if let (Some(cache), Some(store)) = (&self.disk_cache, &self.block_store) {
+        // Only reads on behalf of HTTP requests consult the chunk cache. Background indexing
+        // almost never finds its chunk there and would pay for a database lookup per chunk.
+        if shared::cache_requested()
+            && let (Some(cache), Some(store)) = (&self.disk_cache, &self.block_store)
+        {
             let cached =
                 tokio::time::timeout(self.config.request_timeout.min(CHUNK_DEADLINE), async {
                     let Some(_publication) = cache.publication_guard() else {
@@ -5732,14 +5736,15 @@ mod tests {
             client = client.resolve(&format!("{host}.example.com"), address);
         }
         gateway.client = client.build().unwrap();
+        // Ranking creates the stats that the results below update. It also steps past the
+        // exploration probe, which would otherwise launch `a` first.
+        gateway.peers.chunk_candidates(1001, &sources).unwrap();
         for source in &sources[1..] {
             let fast = Duration::from_millis(1);
             gateway
                 .peers
                 .record_chunk_result(source, Some((fast, fast, 262_144)));
         }
-        // Step past the exploration probe, which would otherwise launch `a` first.
-        gateway.peers.chunk_candidates(1001, &sources).unwrap();
         let geometry = BlockGeometry {
             tx_root,
             block_weave_size: 1100,
@@ -8627,6 +8632,96 @@ mod cache_tests {
         ensure!(stats["background"]["lookups"] == 1);
         ensure!(stats["background"]["misses"] == 1);
         ensure!(stats["background"]["errors"] == 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ar_io_rust_test"]
+    async fn http_chunk_fetches_probe_the_cache_and_background_fetches_skip_it() -> Result<()> {
+        let url = std::env::var("DATABASE_URL")?;
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+        let row = client
+            .query_one(
+                "SELECT current_database(), source FROM public.block_index_state WHERE singleton",
+                &[],
+            )
+            .await?;
+        ensure!(
+            row.get::<_, String>(0) == "ar_io_rust_test",
+            "requires the dedicated test database"
+        );
+        let payload = b"verified chunk bytes";
+        let mut end = [0; 32];
+        end[16..].copy_from_slice(&(payload.len() as u128).to_be_bytes());
+        let hash = sha256(&[payload]);
+        let data_root = hash_leaf(&hash, &end);
+        let tx_root = hash_leaf(&data_root, &end);
+        let chunk = serde_json::json!({
+            "chunk": URL_SAFE_NO_PAD.encode(payload),
+            "data_path": URL_SAFE_NO_PAD.encode([hash.as_slice(), end.as_slice()].concat()),
+            "tx_path": URL_SAFE_NO_PAD.encode([data_root.as_slice(), end.as_slice()].concat()),
+        })
+        .to_string();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let chunk = chunk.clone();
+            async move { chunk }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let source = format!("http://{}", listener.local_addr()?);
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let mut config = Config::new(
+            &source,
+            &source,
+            vec![source.clone()],
+            Duration::from_secs(4),
+            1,
+            1024,
+        )?;
+        config.trusted_node_url = row.get(1);
+        let directory = tempfile::tempdir()?;
+        let gateway = Gateway::new(config)?
+            .with_database(&url)
+            .await?
+            .with_disk_cache(directory.path().into(), 0)
+            .await?;
+        let cache = gateway.disk_cache.as_ref().unwrap();
+        // No indexed block has this root, so a lookup misses and nothing gets published.
+        let geometry = BlockGeometry {
+            tx_root,
+            block_weave_size: 1100,
+            previous_weave_size: 1000,
+        };
+        let fetch = || async {
+            let fetched = gateway
+                .fetch_verified_chunk(1001, geometry)
+                .await?
+                .context("chunk source returned no chunk")?;
+            ensure!(
+                !fetched.cache_hit && fetched.proof.bytes.as_ref() == payload,
+                "chunk was not fetched and verified"
+            );
+            Ok::<_, anyhow::Error>(cache.stats())
+        };
+        // An HTTP read consults the cache before its source.
+        let stats = fetch().await?;
+        ensure!(stats["http"]["lookups"] == 1 && stats["http"]["misses"] == 1);
+        ensure!(stats["background"]["lookups"] == 0);
+        // Background indexing goes straight to the source.
+        let stats = BACKGROUND_CPU.scope((), fetch()).await?;
+        ensure!(
+            stats["http"]["lookups"] == 1 && stats["background"]["lookups"] == 0,
+            "background fetch probed the chunk cache"
+        );
+        ensure!(
+            requests.load(Ordering::SeqCst) == 2,
+            "a fetch did not reach the chunk source"
+        );
         Ok(())
     }
 

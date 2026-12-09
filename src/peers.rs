@@ -39,6 +39,8 @@ const REGISTRY_DISCRIMINATOR: [u8; 8] = [207, 115, 197, 33, 28, 106, 182, 209];
 const GATEWAY_DISCRIMINATOR: [u8; 8] = [210, 132, 162, 254, 10, 224, 45, 86];
 
 pub(crate) const CHUNK_ORIGIN_LIMIT: usize = 48;
+// A failing chunk source backs off for one second, doubling per further failure up to this.
+const MAX_CHUNK_BACKOFF: Duration = Duration::from_secs(60);
 
 pub(crate) fn chunk_slots(source: &str) -> Result<std::sync::Arc<tokio::sync::Semaphore>> {
     use std::sync::{Arc, LazyLock, Weak};
@@ -73,13 +75,18 @@ impl Drop for ChunkPermit {
     }
 }
 
+fn in_background() -> bool {
+    crate::BACKGROUND_CPU.try_with(|()| ()).is_ok()
+}
+
 async fn admit_chunk(
     peers: &PeerState,
     offset: u128,
     configured: &[String],
     attempted: &BTreeSet<String>,
 ) -> Result<Option<(String, ChunkPermit)>> {
-    let fetches = if crate::BACKGROUND_CPU.try_with(|()| ()).is_ok() {
+    let background = in_background();
+    let fetches = if background {
         &CHUNK_FETCHES
     } else {
         &HTTP_CHUNK_FETCHES
@@ -93,8 +100,14 @@ async fn admit_chunk(
                 fetches.acquire().await.context("chunk admission closed")
             })
             .await?;
+        let (sources, healthy) = peers.ranked_chunk_sources(offset, configured)?;
         let mut remaining = false;
-        for source in peers.chunk_candidates(offset, configured)? {
+        for (index, source) in sources.into_iter().enumerate() {
+            // Background work waits for a healthy origin instead of spilling onto sources in
+            // failure backoff. Those stay the last resort once every healthy one was tried.
+            if background && index == healthy && remaining {
+                break;
+            }
             if attempted.contains(&source) {
                 continue;
             }
@@ -138,6 +151,8 @@ where
         (
             BTreeSet::new(),
             FuturesUnordered::new(),
+            // Sources in flight in launch order, each with the time its backup may start.
+            Vec::<(String, Instant)>::new(),
             Instant::now(),
             false,
             budget,
@@ -146,11 +161,15 @@ where
         move |(
             mut attempted,
             mut active,
+            mut running,
             mut launch_at,
             mut exhausted,
             mut remaining,
             mut deadline,
         )| async move {
+            // Background work keeps one backup per chunk, so duplicates leave the shared
+            // budget to first requests. HTTP reads keep two for tail latency.
+            let limit = if in_background() { 2 } else { 3 };
             loop {
                 if exhausted && active.is_empty() {
                     return None;
@@ -160,19 +179,34 @@ where
                         if deadline.is_some() || remaining.is_zero() => {
                         active.clear();
                         return Some(((String::new(), Err(anyhow::anyhow!("chunk request timed out"))),
-                            (attempted, active, launch_at, true, Duration::ZERO, None)));
+                            (attempted, active, running, launch_at, true, Duration::ZERO, None)));
                     }
                     result = active.next(), if !active.is_empty() => {
-                        let result = result.unwrap();
+                        let (source, result): (String, Result<T>) = result.unwrap();
+                        if let Some(finished) = running.iter().position(|(url, _)| *url == source) {
+                            running.remove(finished);
+                            // A background backup starts only once its source runs well past
+                            // the usual time. A source that then loses to a later request is
+                            // cancelled before it can fail, so the loss counts against it.
+                            if result.is_ok() && in_background() {
+                                let now = Instant::now();
+                                for (slow, backup_at) in &running[..finished] {
+                                    if *backup_at <= now {
+                                        peers.record_chunk_result(slow, None);
+                                    }
+                                }
+                            }
+                        }
                         if active.is_empty() {
                             remaining = deadline.take().unwrap().saturating_duration_since(Instant::now());
                         }
-                        return Some((result, (attempted, active, Instant::now(), exhausted, remaining, deadline)));
+                        return Some(((source, result),
+                            (attempted, active, running, Instant::now(), exhausted, remaining, deadline)));
                     }
                     admission = async {
                         tokio::time::sleep_until(launch_at).await;
                         admit_chunk(peers, offset, configured, &attempted).await
-                    }, if active.len() < 3 && !exhausted => {
+                    }, if active.len() < limit && !exhausted => {
                         match admission {
                             Ok(Some((source, permit))) => {
                                 // Only time with admitted requests consumes the chunk budget.
@@ -181,6 +215,7 @@ where
                                 }
                                 attempted.insert(source.clone());
                                 launch_at = Instant::now() + peers.chunk_hedge_delay(&source);
+                                running.push((source.clone(), launch_at));
                                 active.push(async move {
                                     let _permit = permit;
                                     let timer = crate::profiling::start_origin(&source);
@@ -191,7 +226,7 @@ where
                             }
                             Ok(None) => exhausted = true,
                             Err(error) => return Some(((String::new(), Err(error)),
-                                (attempted, active, launch_at, true, remaining, deadline))),
+                                (attempted, active, running, launch_at, true, remaining, deadline))),
                         }
                     }
                 }
@@ -226,6 +261,19 @@ struct GatewayPeer {
 struct ChunkStats {
     timing: Option<(f64, f64)>,
     weight: u8,
+    // Backoff rounds since the last verified chunk, and when the current one ends.
+    backoffs: u32,
+    backoff_until: Option<Instant>,
+    // The origin limit, kept here so ranking need not parse the URL of every candidate.
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+// Ranking order: origins with spare slots, saturated origins, then sources in failure backoff.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChunkTier {
+    Ready,
+    Saturated,
+    Backoff,
 }
 
 struct ArweavePeer {
@@ -551,12 +599,23 @@ impl PeerState {
         json!({ "gateways": state.gateways, "arweaveNodes": nodes })
     }
 
+    #[cfg(test)]
     pub(crate) fn chunk_candidates(
         &self,
         offset: u128,
         configured: &[String],
     ) -> Result<Vec<String>> {
+        Ok(self.ranked_chunk_sources(offset, configured)?.0)
+    }
+
+    /// Ranked sources, and how many of the leading ones are outside failure backoff.
+    fn ranked_chunk_sources(
+        &self,
+        offset: u128,
+        configured: &[String],
+    ) -> Result<(Vec<String>, usize)> {
         let mut state = self.state.lock();
+        let state = &mut *state;
         let mut pool: BTreeMap<String, Option<f64>> = configured
             .iter()
             .map(|url| (url.trim_end_matches('/').to_owned(), None))
@@ -568,23 +627,41 @@ impl PeerState {
                 pool.insert(peer.url.clone(), Some(share));
             }
         }
-        state.chunk_stats.retain(|url, _| pool.contains_key(url));
+        // Stats describe a source, not an offset. Pruning them to the sources of one offset
+        // reset every other peer, so only peers that are no longer known are dropped.
+        if state.chunk_stats.len() > configured.len() + state.nodes.len() {
+            let nodes = &state.nodes;
+            state.chunk_stats.retain(|url, _| {
+                pool.contains_key(url) || nodes.values().any(|peer| peer.url == *url)
+            });
+        }
+        let instant = Instant::now();
         let mut ranked = Vec::with_capacity(pool.len());
         for (url, share) in pool {
-            let stats = state.chunk_stats.entry(url.clone()).or_insert(ChunkStats {
-                timing: None,
-                weight: 50,
-            });
+            if !state.chunk_stats.contains_key(&url) {
+                let stats = ChunkStats {
+                    timing: None,
+                    weight: 50,
+                    backoffs: 0,
+                    backoff_until: None,
+                    slots: chunk_slots(&url)?,
+                };
+                state.chunk_stats.insert(url.clone(), stats);
+            }
+            let stats = &state.chunk_stats[&url];
             let (latency, rate) = stats.timing.unwrap_or((1.0, 262_144.0));
             let cost = (latency + 262_144.0 / rate) * 50.0 / f64::from(stats.weight)
                 + f64::from(50u8.saturating_sub(stats.weight)) / 5.0;
-            let available = chunk_slots(&url)?.available_permits();
+            let available = stats.slots.available_permits();
             let load = 1.0 + (CHUNK_ORIGIN_LIMIT - available) as f64 / CHUNK_ORIGIN_LIMIT as f64;
-            ranked.push((
-                available == 0,
-                cost * load / share.unwrap_or(0.5).max(0.01),
-                url,
-            ));
+            let tier = if stats.backoff_until.is_some_and(|until| until > instant) {
+                ChunkTier::Backoff
+            } else if available == 0 {
+                ChunkTier::Saturated
+            } else {
+                ChunkTier::Ready
+            };
+            ranked.push((tier, cost * load / share.unwrap_or(0.5).max(0.01), url));
         }
         ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         let selection = state.chunk_selection;
@@ -600,21 +677,33 @@ impl PeerState {
             ranked[start..end].rotate_left(selection % (end - start));
             start = end;
         }
-        let available = ranked.iter().take_while(|candidate| !candidate.0).count();
-        if available > 0 && selection % 8 == 0 {
-            let probe = available - 1 - (selection / 8) % available;
+        // Sources in backoff are never promoted. Background work explores an eighth as often
+        // as HTTP reads, so nearly all of it goes to proven sources.
+        let period = if in_background() { 64 } else { 8 };
+        let ready = ranked
+            .iter()
+            .take_while(|candidate| candidate.0 == ChunkTier::Ready)
+            .count();
+        if ready > 0 && selection % period == 0 {
+            let probe = ready - 1 - (selection / period) % ready;
             ranked.swap(0, probe);
         }
+        let healthy = ranked
+            .iter()
+            .take_while(|candidate| candidate.0 != ChunkTier::Backoff)
+            .count();
         let sources = ranked.into_iter().map(|(_, _, url)| url).collect();
-        Ok(sources)
+        Ok((sources, healthy))
     }
 
     /// Background backups launch once a request runs well past the source's usual
     /// full-chunk time. A fixed short delay duplicated nearly every request to
-    /// high-latency peers. HTTP reads keep the short delay for tail latency.
+    /// high-latency peers, and to every source without history, which gets a full
+    /// second instead. HTTP reads keep the short delay for tail latency.
     pub(crate) fn chunk_hedge_delay(&self, url: &str) -> Duration {
         const MIN: f64 = 0.15;
-        if crate::BACKGROUND_CPU.try_with(|()| ()).is_err() {
+        const UNMEASURED: f64 = 1.0;
+        if !in_background() {
             return Duration::from_secs_f64(MIN);
         }
         let state = self.state.lock();
@@ -622,7 +711,7 @@ impl PeerState {
             .chunk_stats
             .get(url.trim_end_matches('/'))
             .and_then(|stats| stats.timing)
-            .map_or(MIN, |(latency, rate)| {
+            .map_or(UNMEASURED, |(latency, rate)| {
                 1.5 * (latency + 262_144.0 / rate.max(1.0))
             });
         Duration::from_secs_f64(expected.clamp(MIN, 2.0))
@@ -641,6 +730,8 @@ impl PeerState {
         if let Some((headers, body, bytes)) = sample {
             crate::profiling::verified_chunk(url, bytes);
             stats.weight = stats.weight.saturating_add(5).min(100);
+            stats.backoffs = 0;
+            stats.backoff_until = None;
             let latency = headers.as_secs_f64();
             let rate = bytes as f64 / body.as_secs_f64().max(0.000_001);
             if bytes > 0 {
@@ -654,6 +745,13 @@ impl PeerState {
             }
         } else {
             stats.weight = stats.weight.saturating_sub(5).max(1);
+            let now = Instant::now();
+            // Failures that land during a backoff belong to the outage that started it.
+            if stats.backoff_until.is_none_or(|until| until <= now) {
+                stats.backoffs = stats.backoffs.saturating_add(1);
+                let backoff = Duration::from_secs(1 << (stats.backoffs - 1).min(6));
+                stats.backoff_until = Some(now + backoff.min(MAX_CHUNK_BACKOFF));
+            }
         }
     }
 
@@ -1607,6 +1705,335 @@ mod tests {
                 .is_ok()
         );
         drop(other);
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_stats_outlive_offsets_their_source_does_not_cover() -> Result<()> {
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let (first, second) = ("http://stats-first.test", "http://stats-second.test");
+        for (url, bucket) in [(first, 0), (second, 1)] {
+            peers.state.lock().nodes.insert(
+                url.to_owned(),
+                ArweavePeer {
+                    url: url.to_owned(),
+                    blocks: 1,
+                    height: 1,
+                    last_seen: now_millis(),
+                    byte_coverage: Some(decode_buckets(&bucket_frame(&[(bucket, 1.0)]))?),
+                    footprint_coverage: None,
+                    weight: 50,
+                },
+            );
+        }
+        let elsewhere = u128::from(DEFAULT_BUCKET_SIZE) + 1;
+        assert_eq!(peers.chunk_candidates(1, &[])?, vec![first]);
+        peers.record_chunk_result(
+            first,
+            Some((Duration::from_secs(2), Duration::from_secs(2), 262_144)),
+        );
+        peers.record_chunk_result(first, None);
+        assert_eq!(peers.chunk_candidates(elsewhere, &[])?, vec![second]);
+        {
+            let state = peers.state.lock();
+            let stats = &state.chunk_stats[first];
+            assert_eq!(stats.timing, Some((2.0, 131_072.0)));
+            assert_eq!((stats.weight, stats.backoffs), (50, 1));
+            assert!(stats.backoff_until.is_some());
+        }
+        // Only a peer that is no longer known loses its history.
+        peers.state.lock().nodes.remove(first);
+        peers.chunk_candidates(elsewhere, &[])?;
+        assert!(!peers.state.lock().chunk_stats.contains_key(first));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_chunk_sources_back_off_until_they_verify_a_chunk() -> Result<()> {
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let sources = vec![
+            "http://backoff-steady.test".to_owned(),
+            "http://backoff-failing.test".to_owned(),
+        ];
+        let (steady, failing) = (&sources[0], &sources[1]);
+        let sample = |millis| {
+            let time = Duration::from_millis(millis);
+            Some((time, time, 262_144))
+        };
+        let healthy = || Ok::<_, anyhow::Error>(peers.ranked_chunk_sources(1, &sources)?.1);
+        peers.chunk_candidates(1, &sources)?;
+        peers.record_chunk_result(steady, sample(100));
+        peers.record_chunk_result(failing, sample(10));
+        assert_eq!(peers.chunk_candidates(1, &sources)?[0], *failing);
+
+        // A failure ranks the faster source last, and exploration does not promote it.
+        peers.record_chunk_result(failing, None);
+        for _ in 0..32 {
+            assert_eq!(
+                peers.chunk_candidates(1, &sources)?,
+                [steady.clone(), failing.clone()]
+            );
+        }
+        // Later failures of the same outage do not lengthen the backoff.
+        peers.record_chunk_result(failing, None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(healthy()?, 2);
+        // Each failure after a backoff doubles the next one, up to the bound.
+        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+            peers.record_chunk_result(failing, None);
+            tokio::time::advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
+            assert_eq!(healthy()?, 1);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(healthy()?, 2);
+        }
+
+        // With every source in backoff they all stay candidates, the last resort included.
+        peers.record_chunk_result(failing, None);
+        peers.record_chunk_result(steady, None);
+        assert_eq!(healthy()?, 0);
+        let attempted = BTreeSet::from([steady.clone()]);
+        let (source, permit) = crate::BACKGROUND_CPU
+            .scope((), admit_chunk(&peers, 1, &sources, &attempted))
+            .await?
+            .unwrap();
+        assert_eq!(source, *failing);
+        drop(permit);
+
+        // A verified chunk ends the backoff at once.
+        peers.record_chunk_result(failing, sample(10));
+        assert_eq!(
+            peers.chunk_candidates(1, &sources)?,
+            [failing.clone(), steady.clone()]
+        );
+        let state = peers.state.lock();
+        let stats = &state.chunk_stats[failing.as_str()];
+        assert_eq!((stats.backoffs, stats.backoff_until), (0, None));
+        Ok(())
+    }
+
+    #[test]
+    fn background_backups_give_unmeasured_sources_a_full_second() -> Result<()> {
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let sources = vec![
+            "http://delay-unmeasured.test".to_owned(),
+            "http://delay-measured.test".to_owned(),
+        ];
+        peers.chunk_candidates(1, &sources)?;
+        peers.record_chunk_result(
+            &sources[1],
+            Some((
+                Duration::from_millis(400),
+                Duration::from_millis(100),
+                262_144,
+            )),
+        );
+        let delays = || {
+            [
+                "http://delay-unranked.test",
+                sources[0].as_str(),
+                sources[1].as_str(),
+            ]
+            .map(|url| peers.chunk_hedge_delay(url))
+        };
+        assert_eq!(delays(), [Duration::from_millis(150); 3]);
+        assert_eq!(
+            crate::BACKGROUND_CPU.sync_scope((), delays),
+            [
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_millis(750)
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_chunks_keep_one_backup_and_replace_failed_requests() -> Result<()> {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let sources: Vec<_> = (0..4)
+            .map(|index| format!("http://backup-limit-{index}.test"))
+            .collect();
+        let started = AtomicUsize::new(0);
+        // The first request of a chunk fails after three seconds. The others stall.
+        let request = |_: String| {
+            let first = started.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                if first {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    bail!("first request failed");
+                }
+                std::future::pending::<Result<()>>().await
+            }
+        };
+        let chunk = || async {
+            started.store(0, Ordering::Relaxed);
+            let fetches = hedged_requests(&peers, 1, &sources, &request, crate::CHUNK_DEADLINE);
+            tokio::pin!(fetches);
+            let stalled = timeout(Duration::from_millis(2999), fetches.next()).await;
+            assert!(stalled.is_err());
+            let stalled = started.load(Ordering::Relaxed);
+            let (_, result) = fetches.next().await.unwrap();
+            assert_eq!(result.unwrap_err().to_string(), "first request failed");
+            // The failed request is replaced at once.
+            assert!(timeout(Duration::ZERO, fetches.next()).await.is_err());
+            (stalled, started.load(Ordering::Relaxed))
+        };
+        assert_eq!(chunk().await, (3, 4));
+        assert_eq!(crate::BACKGROUND_CPU.scope((), chunk()).await, (2, 3));
+        for source in &sources {
+            let _all = chunk_slots(source)?.try_acquire_many_owned(CHUNK_ORIGIN_LIMIT as u32)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_admission_waits_for_a_healthy_origin_before_backoff() -> Result<()> {
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let sources = vec![
+            "http://spill-healthy.test".to_owned(),
+            "http://spill-failing.test".to_owned(),
+        ];
+        peers.chunk_candidates(1, &sources)?;
+        peers.record_chunk_result(&sources[1], None);
+        let saturated = ChunkPermit {
+            origin: Some(
+                chunk_slots(&sources[0])?.try_acquire_many_owned(CHUNK_ORIGIN_LIMIT as u32)?,
+            ),
+            global: None,
+        };
+        let mut attempted = BTreeSet::new();
+        // An HTTP read takes whichever origin has a slot.
+        let (source, permit) = admit_chunk(&peers, 1, &sources, &attempted).await?.unwrap();
+        assert_eq!(source, sources[1]);
+        drop(permit);
+        {
+            let pending =
+                crate::BACKGROUND_CPU.scope((), admit_chunk(&peers, 1, &sources, &attempted));
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(pending.as_mut()).is_pending());
+            drop(saturated);
+            let (source, _permit) = pending.await?.unwrap();
+            assert_eq!(source, sources[0]);
+        }
+        // Once the healthy source was tried, the failing one is the last resort.
+        attempted.insert(sources[0].clone());
+        let (source, _permit) = crate::BACKGROUND_CPU
+            .scope((), admit_chunk(&peers, 1, &sources, &attempted))
+            .await?
+            .unwrap();
+        assert_eq!(source, sources[1]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_sources_overtaken_by_their_backup_back_off() -> Result<()> {
+        use futures_util::StreamExt;
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let sources = vec![
+            "http://overtaken-stalled.test".to_owned(),
+            "http://overtaken-backup.test".to_owned(),
+        ];
+        peers.chunk_candidates(1, &sources)?;
+        peers.record_chunk_result(
+            &sources[0],
+            Some((Duration::from_millis(1), Duration::from_millis(1), 262_144)),
+        );
+        let request = |source: String| async move {
+            if source == "http://overtaken-stalled.test" {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        };
+        let backup_wins = || async {
+            let fetches = hedged_requests(&peers, 1, &sources, &request, crate::CHUNK_DEADLINE);
+            tokio::pin!(fetches);
+            let (source, result) = fetches.next().await.unwrap();
+            result?;
+            assert_eq!(source, sources[1]);
+            let state = peers.state.lock();
+            Ok::<_, anyhow::Error>(state.chunk_stats[sources[0].as_str()].backoffs)
+        };
+        // An HTTP backup starts too early to say anything about the first source.
+        assert_eq!(backup_wins().await?, 0);
+        assert_eq!(crate::BACKGROUND_CPU.scope((), backup_wins()).await?, 1);
+        assert_eq!(
+            peers.chunk_candidates(1, &sources)?,
+            [sources[1].clone(), sources[0].clone()]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_replacements_do_not_blame_backups_inside_their_usual_time() -> Result<()> {
+        use futures_util::StreamExt;
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let sources = vec![
+            "http://blame-first.test".to_owned(),
+            "http://blame-backup.test".to_owned(),
+            "http://blame-replacement.test".to_owned(),
+        ];
+        peers.chunk_candidates(1, &sources)?;
+        // Usual full-chunk times of 0.4 s, 0.8 s and 1.6 s fix the launch order.
+        for (source, millis) in sources.iter().zip([200, 400, 800]) {
+            let time = Duration::from_millis(millis);
+            peers.record_chunk_result(source, Some((time, time, 262_144)));
+        }
+        let request = |source: String| async move {
+            match source.as_str() {
+                "http://blame-first.test" => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    bail!("first request failed")
+                }
+                "http://blame-backup.test" => std::future::pending().await,
+                _ => Ok(()),
+            }
+        };
+        crate::BACKGROUND_CPU
+            .scope((), async {
+                let fetches = hedged_requests(&peers, 1, &sources, &request, crate::CHUNK_DEADLINE);
+                tokio::pin!(fetches);
+                assert_eq!(fetches.next().await.unwrap().0, sources[0]);
+                let (source, result) = fetches.next().await.unwrap();
+                result?;
+                assert_eq!(source, sources[2]);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        // The backup started 0.6 s in and may take 1.2 s, so losing after 1 s proves nothing.
+        let state = peers.state.lock();
+        assert_eq!(state.chunk_stats[sources[1].as_str()].backoffs, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn background_work_explores_an_eighth_as_often_as_http_reads() -> Result<()> {
+        let peers = PeerState::new("http://127.0.0.1:1984")?;
+        let sources = vec![
+            "http://explore-proven.test".to_owned(),
+            "http://explore-new.test".to_owned(),
+        ];
+        peers.chunk_candidates(1, &sources)?;
+        peers.record_chunk_result(
+            &sources[0],
+            Some((
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                262_144,
+            )),
+        );
+        // Counts the selections that put the unproven source first.
+        let probes = || {
+            (0..128)
+                .filter(|selection| {
+                    peers.state.lock().chunk_selection = *selection;
+                    peers.chunk_candidates(1, &sources).unwrap()[0] == sources[1]
+                })
+                .count()
+        };
+        assert_eq!(probes(), 8);
+        assert_eq!(crate::BACKGROUND_CPU.sync_scope((), probes), 1);
         Ok(())
     }
 

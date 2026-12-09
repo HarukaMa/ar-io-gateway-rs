@@ -8,10 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, time::timeout};
+use tokio_postgres::error::SqlState;
 
 use crate::{
     BundleItems, CONSENSUS_DEPTH, Gateway, MAX_BUNDLE_DEPTH, NodeInfo,
-    database::{BlockStore, BundleLocation, Checkpoint, IndexBlock, ObjectMetadata},
+    database::{
+        BlockStore, BundleLocation, Checkpoint, IndexBlock, ObjectMetadata, ResolvedBatchTags,
+    },
     decode_b64, endpoint, parse_u128, require_bundle_tags,
 };
 
@@ -1442,6 +1445,7 @@ pub async fn import_bundles(
 pub(crate) async fn index_bundle_content(
     gateway: &Gateway,
     store: &mut BlockStore,
+    pre_intern: Option<TagPreInterner<'_>>,
     bundle: std::sync::Arc<crate::VerifiedRoot>,
 ) -> Result<u64> {
     let crate::VerifiedRoot {
@@ -1452,6 +1456,7 @@ pub(crate) async fn index_bundle_content(
     index_bundle_source(
         gateway,
         store,
+        pre_intern,
         &root.id,
         root.bytes.clone(),
         root.block_height,
@@ -1465,11 +1470,13 @@ pub(crate) async fn index_bundle_content(
 pub(crate) async fn index_authenticated_bundle(
     gateway: &Gateway,
     store: &mut BlockStore,
+    pre_intern: Option<TagPreInterner<'_>>,
     root: &crate::AuthenticatedRoot,
 ) -> Result<u64> {
     index_bundle_source(
         gateway,
         store,
+        pre_intern,
         &root.id,
         root.bytes.with_gateway(gateway).await,
         root.block_height,
@@ -1483,6 +1490,7 @@ pub(crate) async fn index_authenticated_bundle(
 async fn index_bundle_source(
     gateway: &Gateway,
     store: &mut BlockStore,
+    pre_intern: Option<TagPreInterner<'_>>,
     encoded_id: &str,
     content: crate::content::Content,
     block_height: u64,
@@ -1579,6 +1587,7 @@ async fn index_bundle_source(
         persist_bundle(
             gateway,
             store,
+            pre_intern,
             &root_id,
             content,
             format,
@@ -1595,6 +1604,7 @@ async fn index_bundle_source(
 pub(crate) async fn index_streamed_bundle(
     gateway: &Gateway,
     store: &mut BlockStore,
+    pre_intern: Option<TagPreInterner<'_>>,
     id: &[u8; 32],
     height: u64,
 ) -> Result<u64> {
@@ -1624,7 +1634,7 @@ pub(crate) async fn index_streamed_bundle(
     let encoded = URL_SAFE_NO_PAD.encode(id);
     let Some(data_root) = data_root.filter(|root| !root.is_empty()) else {
         let root = gateway.retrieve_direct_with_tags(&encoded).await?;
-        return index_bundle_content(gateway, store, root).await;
+        return index_bundle_content(gateway, store, pre_intern, root).await;
     };
     let geometry = timeout(gateway.config.request_timeout, async {
         let (previous, block) = store
@@ -1670,12 +1680,316 @@ pub(crate) async fn index_streamed_bundle(
         crate::streaming::ChunkSource::new(gateway, geometry),
         usize::try_from(size).context("bundle size exceeds addressable range")?,
     );
-    persist_bundle(gateway, store, id, content, format, height, false, false).await
+    persist_bundle(
+        gateway, store, pre_intern, id, content, format, height, false, false,
+    )
+    .await
+}
+
+/// A bundle worker's second connection. It resolves the next batch's tag dictionary
+/// entries while the current batch commits on the worker's main connection.
+pub(crate) struct TagPreInterner<'a> {
+    pub(crate) store: &'a mut BlockStore,
+    /// Shared by every worker, so pre-interning adds bounded lookup concurrency.
+    pub(crate) permits: &'a tokio::sync::Semaphore,
+}
+
+impl TagPreInterner<'_> {
+    /// Commits the dictionary entries `objects` need and returns their mappings, or
+    /// `None` when the batch commit has to resolve them itself.
+    async fn resolve(
+        &mut self,
+        gateway: &Gateway,
+        objects: &[ObjectMetadata],
+    ) -> Result<Option<ResolvedBatchTags>> {
+        if objects.is_empty() {
+            return Ok(None);
+        }
+        let result = {
+            // Waiting for admission must not consume the database timeout.
+            let _permit = self
+                .permits
+                .acquire()
+                .await
+                .context("tag pre-intern admission closed")?;
+            timeout(
+                gateway.config.request_timeout,
+                self.store.intern_tags_owned(objects),
+            )
+            .await
+            .context("pre-interning bundle tags timed out")
+            .and_then(|result| result)
+        };
+        let error = match result {
+            Ok(tags) => return Ok(Some(tags)),
+            Err(error) => error,
+        };
+        // Pre-interning only saves time. After a transient failure the commit resolves
+        // the same tags itself. Any other failure fails the bundle here.
+        let Some(kind) = transient_commit_error(&error) else {
+            return Err(error.context("pre-interning bundle tags"));
+        };
+        if kind == TransientCommitError::DeadlineElapsed {
+            // The abandoned statement may still be running on this connection.
+            *self.store = self
+                .store
+                .reconnect()
+                .await
+                .context("reconnecting the tag pre-intern connection")?;
+        }
+        eprintln!("pre-interning bundle tags fell back to the commit ({kind:?}): {error:#}");
+        Ok(None)
+    }
+}
+
+/// Pre-interning is on unless AR_IO_PRE_INTERN_TAGS is `0` or `false`.
+pub(crate) fn pre_intern_tags_enabled() -> bool {
+    pre_intern_tags_setting(std::env::var("AR_IO_PRE_INTERN_TAGS").ok().as_deref())
+}
+
+fn pre_intern_tags_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("false")
+    })
+}
+
+// Transient database failures are retried in place this many times per batch.
+const MAX_TRANSIENT_COMMIT_RETRIES: usize = 3;
+const TRANSIENT_COMMIT_BACKOFF: [Duration; MAX_TRANSIENT_COMMIT_RETRIES] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+    Duration::from_millis(3000),
+];
+// A batch that ran out of time is halved down to this many occurrences per commit.
+const MIN_SPLIT_BATCH_LOCATIONS: usize = 256;
+
+/// The database ran out of time or could not take a lock. That proves nothing about
+/// the batch, so the same commit can be tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransientCommitError {
+    /// 57014: the server cancelled a statement, normally at statement_timeout.
+    QueryCanceled,
+    /// 55P03: a lock wait exceeded lock_timeout.
+    LockNotAvailable,
+    /// 40P01: the server chose this transaction as the deadlock victim.
+    DeadlockDetected,
+    /// A client-side deadline elapsed, so the statement may still be running.
+    DeadlineElapsed,
+}
+
+impl TransientCommitError {
+    /// Out of time rather than waiting on a lock, so a smaller batch can help.
+    fn timed_out(self) -> bool {
+        matches!(self, Self::QueryCanceled | Self::DeadlineElapsed)
+    }
+}
+
+fn transient_sqlstate(code: &SqlState) -> Option<TransientCommitError> {
+    if *code == SqlState::QUERY_CANCELED {
+        Some(TransientCommitError::QueryCanceled)
+    } else if *code == SqlState::LOCK_NOT_AVAILABLE {
+        Some(TransientCommitError::LockNotAvailable)
+    } else if *code == SqlState::T_R_DEADLOCK_DETECTED {
+        Some(TransientCommitError::DeadlockDetected)
+    } else {
+        None
+    }
+}
+
+fn transient_commit_error(error: &anyhow::Error) -> Option<TransientCommitError> {
+    error.chain().find_map(|cause| {
+        if cause.is::<tokio::time::error::Elapsed>() {
+            return Some(TransientCommitError::DeadlineElapsed);
+        }
+        cause
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(tokio_postgres::Error::code)
+            .and_then(transient_sqlstate)
+    })
+}
+
+type BundleBatch = (Vec<ObjectMetadata>, Vec<BundleLocation>, bool);
+
+/// Whether every occurrence follows its parent when both are in `locations`.
+fn parents_precede_children(locations: &[BundleLocation]) -> bool {
+    let positions: HashMap<&[u128], usize> = locations
+        .iter()
+        .enumerate()
+        .map(|(index, location)| (location.path.as_slice(), index))
+        .collect();
+    locations.iter().enumerate().all(|(index, location)| {
+        location
+            .path
+            .split_last()
+            .and_then(|(_, parent)| positions.get(parent))
+            .is_none_or(|parent| *parent < index)
+    })
+}
+
+/// Splits a verified batch into ordered parts of at most `max_locations` occurrences.
+///
+/// Traversal emits a nested bundle before its children, and the store resolves a
+/// parent from the same or an earlier commit, so parts keep the traversal order.
+/// Each part carries the metadata its occurrences reference, and only the last part
+/// can complete the bundle.
+fn split_bundle_batch(
+    objects: &[ObjectMetadata],
+    locations: &[BundleLocation],
+    complete: bool,
+    max_locations: usize,
+) -> Vec<BundleBatch> {
+    // A batch that ever put a child first stays whole instead of losing its parent.
+    let max_locations = if parents_precede_children(locations) {
+        max_locations.max(1)
+    } else {
+        locations.len().max(1)
+    };
+    // Every distinct version of an ID is kept, so conflicting metadata still reaches
+    // the store's conflict check.
+    let mut metadata: HashMap<&[u8], Vec<&ObjectMetadata>> = HashMap::new();
+    for object in objects {
+        let versions = metadata.entry(object.id.as_slice()).or_default();
+        if !versions.contains(&object) {
+            versions.push(object);
+        }
+    }
+    // Metadata without an occurrence stays in the first part, where the store rejects it.
+    let located: std::collections::HashSet<&[u8]> = locations
+        .iter()
+        .map(|location| location.id.as_slice())
+        .collect();
+    let mut unlocated: Vec<ObjectMetadata> = objects
+        .iter()
+        .filter(|object| !located.contains(object.id.as_slice()))
+        .cloned()
+        .collect();
+    let count = locations.len().div_ceil(max_locations);
+    let mut parts: Vec<BundleBatch> = locations
+        .chunks(max_locations)
+        .enumerate()
+        .map(|(index, part)| {
+            let mut part_objects = std::mem::take(&mut unlocated);
+            let mut referenced = std::collections::HashSet::new();
+            for location in part {
+                if referenced.insert(location.id.as_slice())
+                    && let Some(versions) = metadata.get(location.id.as_slice())
+                {
+                    part_objects.extend(versions.iter().map(|object| (*object).clone()));
+                }
+            }
+            (part_objects, part.to_vec(), complete && index + 1 == count)
+        })
+        .collect();
+    if parts.is_empty() {
+        // An empty batch still records progress or completion.
+        parts.push((unlocated, Vec::new(), complete));
+    }
+    parts
+}
+
+/// Commits one verified batch, retrying transient database failures in place. A
+/// batch that ran out of time is retried as smaller ordered parts.
+///
+/// Every attempt is a fresh transaction that repeats the store's checks. A part the
+/// server committed despite an elapsed client deadline replays unchanged.
+async fn commit_bundle_batch_with_retry(
+    gateway: &Gateway,
+    store: &mut BlockStore,
+    root_id: &[u8; 32],
+    objects: &[ObjectMetadata],
+    locations: &[BundleLocation],
+    complete: bool,
+    mut pre_interned: Option<ResolvedBatchTags>,
+) -> Result<()> {
+    use std::{borrow::Cow, collections::VecDeque};
+    let mut parts = VecDeque::from([(Cow::Borrowed(objects), Cow::Borrowed(locations), complete)]);
+    let mut retries = 0;
+    while let Some((objects, locations, complete)) = parts.front() {
+        let occurrences = locations.len();
+        let attempt = crate::profiling::measure(crate::profiling::Stage::Persistence, async {
+            // Waiting for a writer must not consume the database commit timeout. The
+            // permit is released again before any backoff.
+            let _writer = gateway
+                .bundle_writers
+                .acquire()
+                .await
+                .context("bundle writer admission closed")?;
+            timeout(
+                gateway.config.request_timeout,
+                // Pre-interned tags cover the whole batch and are spent on its first
+                // attempt. Later attempts resolve through the shared dictionary cache.
+                store.commit_bundle_batch_with_tags(
+                    root_id,
+                    objects,
+                    locations,
+                    *complete,
+                    pre_interned.take(),
+                ),
+            )
+            .await
+            .context("committing bundle metadata timed out")?
+        })
+        .await;
+        let Err(error) = attempt else {
+            parts.pop_front();
+            continue;
+        };
+        let Some(kind) = transient_commit_error(&error) else {
+            return Err(error);
+        };
+        if retries == MAX_TRANSIENT_COMMIT_RETRIES {
+            return Err(error.context(format!(
+                "bundle commit failed after {retries} transient retries"
+            )));
+        }
+        let backoff = TRANSIENT_COMMIT_BACKOFF[retries];
+        retries += 1;
+        if kind.timed_out() && occurrences > MIN_SPLIT_BATCH_LOCATIONS {
+            let limit = occurrences.div_ceil(2).max(MIN_SPLIT_BATCH_LOCATIONS);
+            let mut smaller = VecDeque::new();
+            for (objects, locations, complete) in parts {
+                if locations.len() <= limit {
+                    smaller.push_back((objects, locations, complete));
+                    continue;
+                }
+                smaller.extend(
+                    split_bundle_batch(&objects, &locations, complete, limit)
+                        .into_iter()
+                        .map(|(objects, locations, complete)| {
+                            (Cow::Owned(objects), Cow::Owned(locations), complete)
+                        }),
+                );
+            }
+            parts = smaller;
+        }
+        eprintln!(
+            "bundle {} commit hit a transient database failure ({kind:?}); retry {retries}/{MAX_TRANSIENT_COMMIT_RETRIES} after {}ms, {} part(s) pending: {error:#}",
+            URL_SAFE_NO_PAD.encode(root_id),
+            backoff.as_millis(),
+            parts.len()
+        );
+        if kind == TransientCommitError::DeadlineElapsed {
+            // The abandoned statement keeps this root's locks until the server finishes
+            // or cancels it, so the retry cannot overtake it on any connection. A read
+            // returns once this connection has drained. One that stays busy is replaced.
+            let drained = timeout(gateway.config.request_timeout, store.state()).await;
+            if !matches!(drained, Ok(Ok(_))) {
+                *store = store
+                    .reconnect()
+                    .await
+                    .context("reconnecting after a bundle commit deadline")?;
+            }
+        }
+        tokio::time::sleep(backoff).await;
+    }
+    Ok(())
 }
 
 async fn persist_bundle(
     gateway: &Gateway,
     store: &mut BlockStore,
+    mut pre_intern: Option<TagPreInterner<'_>>,
     root_id: &[u8; 32],
     content: crate::content::Content,
     format: crate::BundleFormat,
@@ -1700,25 +2014,22 @@ async fn persist_bundle(
     .await?;
     let mut verification_time = started.elapsed();
     let mut persistence_time = Duration::ZERO;
+    let mut pre_intern_time = Duration::ZERO;
+    // Committed tag mappings for `batch`, resolved while the previous batch committed.
+    let mut pre_interned = None;
     loop {
         let (objects, locations, complete) = batch;
         let commit = async {
             let started = Instant::now();
-            crate::profiling::measure(crate::profiling::Stage::Persistence, async {
-                // Waiting for a writer must not consume the database commit timeout.
-                let _writer = gateway
-                    .bundle_writers
-                    .acquire()
-                    .await
-                    .context("bundle writer admission closed")?;
-                timeout(
-                    gateway.config.request_timeout,
-                    store.commit_bundle_batch(root_id, &objects, &locations, complete),
-                )
-                .await
-                .context("committing bundle metadata timed out")??;
-                Ok(())
-            })
+            commit_bundle_batch_with_retry(
+                gateway,
+                store,
+                root_id,
+                &objects,
+                &locations,
+                complete,
+                pre_interned.take(),
+            )
             .await?;
             Ok::<_, anyhow::Error>(started.elapsed())
         };
@@ -1726,9 +2037,10 @@ async fn persist_bundle(
             persistence_time += commit.await?;
             occurrences += locations.len() as u64;
             eprintln!(
-                "indexed bundle {encoded_id}: occurrences={occurrences} cache_hit={cache_hit} reused_root_facts={reused_facts} item_verification_ms={} persistence_ms={}",
+                "indexed bundle {encoded_id}: occurrences={occurrences} cache_hit={cache_hit} reused_root_facts={reused_facts} item_verification_ms={} persistence_ms={} pre_intern_ms={}",
                 verification_time.as_millis(),
-                persistence_time.as_millis()
+                persistence_time.as_millis(),
+                pre_intern_time.as_millis()
             );
             return Ok(occurrences);
         }
@@ -1742,13 +2054,25 @@ async fn persist_bundle(
                 height,
             )
             .await?;
-            Ok::<_, anyhow::Error>((next, started.elapsed()))
+            let verified = started.elapsed();
+            // Resolve its tags on the second connection as well, so its commit holds a
+            // writer permit only for the batch transaction.
+            let started = Instant::now();
+            let tags = match pre_intern.as_mut() {
+                Some(pre_intern) => pre_intern.resolve(gateway, &next.0).await?,
+                None => None,
+            };
+            Ok::<_, anyhow::Error>((next, tags, verified, started.elapsed()))
         };
-        let (committed, (next, verified)) = tokio::try_join!(commit, verify)?;
+        // A failure on either side abandons the other mid-flight. The worker replaces
+        // both connections after a failed bundle, so no later root queues behind it.
+        let (committed, (next, tags, verified, interned)) = tokio::try_join!(commit, verify)?;
         persistence_time += committed;
         verification_time += verified;
+        pre_intern_time += interned;
         occurrences += locations.len() as u64;
         batch = next;
+        pre_interned = tags;
     }
 }
 
@@ -2178,6 +2502,249 @@ mod bundle_tests {
         Ok(())
     }
 
+    fn test_object(id: u8) -> ObjectMetadata {
+        ObjectMetadata {
+            id: vec![id; 32],
+            kind: 1,
+            signature: vec![id; 8],
+            anchor: Vec::new(),
+            owner_address: vec![0xee; 32],
+            owner_public_key: vec![0xee; 8],
+            target: Vec::new(),
+            data_size: 1,
+            content_type: None,
+            content_encoding: None,
+            signature_type: 1,
+            format: None,
+            quantity: None,
+            reward: None,
+            denomination: None,
+            data_root: None,
+            tags: vec![(b"name".to_vec(), vec![id])],
+        }
+    }
+
+    fn test_location(id: u8, parent: u8, path: &[u128]) -> BundleLocation {
+        BundleLocation {
+            id: vec![id; 32],
+            parent_id: vec![parent; 32],
+            path: path.to_vec(),
+            item_offset: path[path.len() - 1],
+            item_size: 2,
+            data_offset: 1,
+            json: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn split_batches_keep_traversal_order_metadata_and_completion() -> Result<()> {
+        let (leaf, leaf_id) = signed_data_item(b"leaf", &[]);
+        let (nested, nested_id) = signed_data_item(&encode_bundle(&[&leaf, &leaf]), BUNDLE_TAGS);
+        let (plain, plain_id) = signed_data_item(b"plain", &[]);
+        let root = encode_bundle(&[&nested, &plain, &nested]);
+        let mut traversal =
+            BundleTraversal::new(root.into(), &[0xc1; 32], crate::BundleFormat::Binary).await?;
+        let unfiltered = crate::index_filter::IndexFilter::default();
+        let (objects, locations, complete) =
+            next_bundle_batch(&mut traversal, 16, &unfiltered, 0).await?;
+        assert!(complete);
+        // Depth-first: every nested bundle is followed by its own children.
+        let ids: Vec<_> = locations
+            .iter()
+            .map(|location| location.id.as_slice())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                nested_id, leaf_id, leaf_id, plain_id, nested_id, leaf_id, leaf_id
+            ]
+            .iter()
+            .map(|id| id.as_slice())
+            .collect::<Vec<_>>()
+        );
+        assert!(parents_precede_children(&locations));
+        for max_locations in 1..=locations.len() + 1 {
+            for complete in [false, true] {
+                let parts = split_bundle_batch(&objects, &locations, complete, max_locations);
+                assert_eq!(parts.len(), locations.len().div_ceil(max_locations));
+                let rejoined: Vec<_> = parts.iter().flat_map(|part| part.1.clone()).collect();
+                assert_eq!(rejoined, locations, "parts must keep the traversal order");
+                let mut committed = std::collections::HashSet::new();
+                for (index, (part_objects, part_locations, part_complete)) in
+                    parts.iter().enumerate()
+                {
+                    assert!(part_locations.len() <= max_locations);
+                    assert_eq!(*part_complete, complete && index + 1 == parts.len());
+                    let mut referenced: Vec<&[u8]> = Vec::new();
+                    for location in part_locations {
+                        if !referenced.contains(&location.id.as_slice()) {
+                            referenced.push(&location.id);
+                        }
+                        // A child's parent is committed by this part or an earlier one.
+                        let (_, parent) = location.path.split_last().unwrap();
+                        assert!(
+                            parent.is_empty() || committed.contains(parent),
+                            "a child was split ahead of its parent"
+                        );
+                        committed.insert(location.path.as_slice());
+                    }
+                    // One copy of the metadata per ID the part references, and nothing else.
+                    let carried: Vec<_> = part_objects
+                        .iter()
+                        .map(|object| object.id.as_slice())
+                        .collect();
+                    assert_eq!(carried, referenced);
+                    assert!(part_objects.iter().all(|object| objects.contains(object)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_batches_keep_metadata_the_store_has_to_reject() {
+        let mut conflicting = test_object(1);
+        conflicting.data_size += 1;
+        // ID 1 has two versions and ID 9 has no occurrence.
+        let objects = [
+            test_object(1),
+            test_object(2),
+            conflicting.clone(),
+            test_object(9),
+        ];
+        let locations = [
+            test_location(1, 0, &[100]),
+            test_location(2, 0, &[200]),
+            test_location(1, 0, &[300]),
+        ];
+        let parts = split_bundle_batch(&objects, &locations, true, 2);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0].0,
+            [
+                test_object(9),
+                test_object(1),
+                conflicting.clone(),
+                test_object(2)
+            ]
+        );
+        assert_eq!(parts[0].1, locations[..2]);
+        assert_eq!(parts[1].0, [test_object(1), conflicting]);
+        assert_eq!(parts[1].1, locations[2..]);
+        assert_eq!((parts[0].2, parts[1].2), (false, true));
+    }
+
+    #[test]
+    fn split_batches_stay_whole_when_empty_or_out_of_order() {
+        for complete in [false, true] {
+            assert_eq!(
+                split_bundle_batch(&[], &[], complete, 256),
+                [(Vec::new(), Vec::new(), complete)]
+            );
+        }
+        // A child ahead of its parent would lose it if the batch were cut between them.
+        let locations = [
+            test_location(2, 1, &[100, 50]),
+            test_location(1, 0, &[100]),
+            test_location(3, 0, &[300]),
+        ];
+        let objects = [test_object(2), test_object(1), test_object(3)];
+        assert!(!parents_precede_children(&locations));
+        assert_eq!(
+            split_bundle_batch(&objects, &locations, true, 1),
+            [(objects.to_vec(), locations.to_vec(), true)]
+        );
+        // A zero limit still makes progress.
+        let parts = split_bundle_batch(&objects[1..], &locations[1..], false, 0);
+        assert_eq!(parts.len(), 2);
+    }
+
+    /// Fails one query through a minimal PostgreSQL wire peer. Without a database that
+    /// is the only way to obtain a client error that carries a SQLSTATE.
+    async fn postgres_error(code: &str) -> tokio_postgres::Error {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fields = format!("SERROR\0VERROR\0C{code}\0Mrejected\0\0");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // The startup packet has no type byte. Accept it and report an idle session.
+            let length = socket.read_u32().await.unwrap() as usize;
+            socket.read_exact(&mut vec![0; length - 4]).await.unwrap();
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            // Answer the simple query with ErrorResponse and ReadyForQuery.
+            let mut header = [0; 5];
+            socket.read_exact(&mut header).await.unwrap();
+            let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            socket.read_exact(&mut vec![0; length - 4]).await.unwrap();
+            let mut reply = vec![b'E'];
+            reply.extend((fields.len() as u32 + 4).to_be_bytes());
+            reply.extend(fields.as_bytes());
+            reply.extend(b"Z\0\0\0\x05I");
+            socket.write_all(&reply).await.unwrap();
+            // Hold the socket until the client hangs up.
+            let _ = socket.read(&mut header).await;
+        });
+        let (client, connection) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=test"),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .unwrap();
+        let driver = tokio::spawn(connection);
+        let error = client.batch_execute("SELECT 1").await.unwrap_err();
+        drop(client);
+        let _ = driver.await;
+        server.await.unwrap();
+        error
+    }
+
+    #[tokio::test]
+    async fn only_timeouts_lock_failures_and_deadlocks_are_transient() {
+        use TransientCommitError::*;
+        for (code, transient) in [
+            ("57014", Some(QueryCanceled)),
+            ("55P03", Some(LockNotAvailable)),
+            ("40P01", Some(DeadlockDetected)),
+            ("23505", None),
+            ("23503", None),
+        ] {
+            assert_eq!(
+                transient_sqlstate(&SqlState::from_code(code)),
+                transient,
+                "{code}"
+            );
+            // The store's client errors reach the indexer under added context.
+            let error = anyhow::Error::from(postgres_error(code).await)
+                .context("committing bundle metadata");
+            assert_eq!(transient_commit_error(&error), transient, "{code}");
+        }
+        assert_eq!(
+            transient_commit_error(&anyhow::anyhow!("conflicting immutable object metadata")),
+            None
+        );
+        let elapsed = timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let error = anyhow::Error::from(elapsed).context("committing bundle metadata timed out");
+        assert_eq!(transient_commit_error(&error), Some(DeadlineElapsed));
+        assert!(QueryCanceled.timed_out() && DeadlineElapsed.timed_out());
+        assert!(!LockNotAvailable.timed_out() && !DeadlockDetected.timed_out());
+    }
+
+    #[test]
+    fn pre_interning_is_on_unless_explicitly_disabled() {
+        for value in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+            assert!(pre_intern_tags_setting(value), "{value:?}");
+        }
+        for value in ["0", "false", "FALSE", " false "] {
+            assert!(!pre_intern_tags_setting(Some(value)), "{value:?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires ar_io_rust_test; takes a temporary bundle-progress table lock"]
     async fn bundle_writer_limit_bounds_commits_and_releases_on_cancel() -> Result<()> {
@@ -2202,18 +2769,23 @@ mod bundle_tests {
         )?;
         config.index_writers = 2;
         let gateway = Gateway::new(config)?;
-        let root_id = crate::sha256(&[b"bundle-writer-admission-test"]);
+        // Distinct roots keep every admitted commit waiting on the table lock itself
+        // instead of behind another commit's root lock.
+        let root_ids: Vec<[u8; 32]> = (0..crate::background::INDEX_WORKERS as u8)
+            .map(|index| crate::sha256(&[b"bundle-writer-admission-test", &[index]]))
+            .collect();
+        let ids: Vec<&[u8]> = root_ids.iter().map(|id| id.as_slice()).collect();
         let exists: bool = client
             .query_one(
-                "SELECT EXISTS(SELECT 1 FROM public.objects WHERE id=$1)",
-                &[&&root_id[..]],
+                "SELECT EXISTS(SELECT 1 FROM public.objects WHERE id=ANY($1))",
+                &[&ids],
             )
             .await?
             .get(0);
         ensure!(!exists, "writer admission fixture ID already exists");
         let mut stores = Vec::new();
-        for _ in 0..crate::background::INDEX_WORKERS {
-            stores.push(BlockStore::connect(&url).await?);
+        for root_id in &root_ids {
+            stores.push((BlockStore::connect(&url).await?, *root_id));
         }
         let lock = client.transaction().await?;
         lock.batch_execute(
@@ -2221,12 +2793,13 @@ mod bundle_tests {
         ).await?;
         let pid: i32 = lock.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
         let mut jobs = tokio::task::JoinSet::new();
-        for mut store in stores {
+        for (mut store, root_id) in stores {
             let gateway = gateway.clone();
             jobs.spawn(async move {
                 persist_bundle(
                     &gateway,
                     &mut store,
+                    None,
                     &root_id,
                     encode_bundle(&[]).into(),
                     crate::BundleFormat::Binary,
@@ -2284,7 +2857,8 @@ mod bundle_tests {
             persist_bundle(
                 &gateway,
                 &mut store,
-                &root_id,
+                None,
+                &root_ids[0],
                 encode_bundle(&[]).into(),
                 crate::BundleFormat::Binary,
                 0,
@@ -2299,6 +2873,113 @@ mod bundle_tests {
             format!("{error:#}").contains("bundle root lacks completed canonical metadata"),
             "retry did not reach bundle validation: {error:#}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires ar_io_rust_test; takes a temporary bundle-progress table lock"]
+    async fn bundle_commit_retries_transient_failures_in_place() -> Result<()> {
+        let url = std::env::var("DATABASE_URL")?;
+        let (mut client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+        let database: String = client
+            .query_one("SELECT current_database()", &[])
+            .await?
+            .get(0);
+        ensure!(
+            database == "ar_io_rust_test",
+            "requires the dedicated test database"
+        );
+        let root_id = crate::sha256(&[b"bundle-commit-retry-test"]);
+        let exists: bool = client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM public.objects WHERE id=$1)",
+                &[&&root_id[..]],
+            )
+            .await?
+            .get(0);
+        ensure!(!exists, "commit retry fixture ID already exists");
+        // With a 1s deadline the client gives up first and waits for its abandoned
+        // statement. With a long one the server's 5s lock_timeout fails the statement.
+        for deadline in [1, 30] {
+            let gateway = Gateway::new(crate::Config::new(
+                "http://127.0.0.1:1",
+                "http://127.0.0.1:1",
+                vec!["http://127.0.0.1:1".into()],
+                Duration::from_secs(deadline),
+                1,
+                1024,
+            )?)?;
+            let mut store = BlockStore::connect(&url).await?;
+            let lock = client.transaction().await?;
+            lock.batch_execute(
+                "SET LOCAL lock_timeout='1s'; LOCK TABLE public.bundle_progress IN ACCESS EXCLUSIVE MODE",
+            ).await?;
+            let pid: i32 = lock.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+            let mut job = tokio::spawn(async move {
+                let result = persist_bundle(
+                    &gateway,
+                    &mut store,
+                    None,
+                    &root_id,
+                    encode_bundle(&[]).into(),
+                    crate::BundleFormat::Binary,
+                    0,
+                    false,
+                    false,
+                )
+                .await;
+                (store, result)
+            });
+            let wait_for_blocked = async |expected: i64| {
+                loop {
+                    lock.query_one("SELECT pg_stat_clear_snapshot()", &[])
+                        .await?;
+                    let blocked: i64 = lock
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity
+                             WHERE $1=ANY(pg_blocking_pids(pid))
+                               AND datname=current_database() AND backend_type='client backend'",
+                            &[&pid],
+                        )
+                        .await?
+                        .get(0);
+                    if blocked == expected {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut job => anyhow::bail!(
+                    "bundle commit exited while blocked: {:?}",
+                    result.map(|(_, result)| result)
+                ),
+                result = timeout(Duration::from_secs(10), async {
+                    wait_for_blocked(1).await?;
+                    if deadline == 1 {
+                        // Nothing shows the client deadline, so outwait it.
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        Ok(())
+                    } else {
+                        wait_for_blocked(0).await
+                    }
+                }) => result.context("the first commit attempt did not fail while blocked")??,
+            }
+            lock.rollback().await?;
+            let (store, result) = timeout(Duration::from_secs(10), job)
+                .await
+                .context("the retried commit did not finish after unlocking")??;
+            let error = result.expect_err("missing bundle root was accepted");
+            ensure!(
+                format!("{error:#}").contains("bundle root lacks completed canonical metadata"),
+                "a transient failure was not retried up to bundle validation: {error:#}"
+            );
+            ensure!(
+                !store.bundle_complete(&root_id).await?,
+                "the retried connection is unusable"
+            );
+        }
         Ok(())
     }
 
@@ -2459,7 +3140,7 @@ mod bundle_tests {
                 .collect();
             let mut filtered_rows = None;
             for _ in 0..2 {
-                let kept = persist_bundle(&filtered, &mut store, &root_id, bytes.clone().into(),
+                let kept = persist_bundle(&filtered, &mut store, None, &root_id, bytes.clone().into(),
                     crate::BundleFormat::Json, height as u64, false, false).await?;
                 ensure!(kept == parents.len() as u64 && !parents.is_empty(),
                     "filtered pass kept {kept} of {} nested parents", parents.len());
@@ -2479,14 +3160,18 @@ mod bundle_tests {
             }
             // Completion is final, so a later filter change cannot add skipped items.
             let gateway = gateway_with(r#"{"always":true}"#)?;
-            let error = persist_bundle(&gateway, &mut store, &root_id, bytes.clone().into(),
+            let error = persist_bundle(&gateway, &mut store, None, &root_id, bytes.clone().into(),
                 crate::BundleFormat::Json, 0, false, false).await
                 .expect_err("completed filtered root acquired skipped items");
             ensure!(format!("{error:#}").contains("completed bundle cannot acquire new occurrences"),
                 "unexpected completed-root error: {error:#}");
             ensure!(store.bundle_location(&leaf_id).await?.is_none(), "rejected unfiltered pass indexed the leaf");
             client.execute("DELETE FROM public.bundle_progress WHERE root_key=$1", &[&root_key]).await?;
-            let occurrences = persist_bundle(&gateway, &mut store, &root_id, bytes.clone().into(),
+            // The pipelined pass resolves each next batch's tags on a second connection.
+            let mut intern_store = store.reconnect().await?;
+            let permits = tokio::sync::Semaphore::new(1);
+            let pre_intern = TagPreInterner { store: &mut intern_store, permits: &permits };
+            let occurrences = persist_bundle(&gateway, &mut store, Some(pre_intern), &root_id, bytes.clone().into(),
                 crate::BundleFormat::Json, 0, false, false).await?;
             ensure!(occurrences == locations.len() as u64 && locations.len() >= 2,
                 "pipelined batches reported {occurrences} of {} occurrences", locations.len());

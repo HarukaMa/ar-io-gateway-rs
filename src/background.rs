@@ -18,9 +18,9 @@ use tokio::{
 
 use crate::{
     Config, ContentCache, Gateway, MAX_JSON_BYTES, VerifiedRoot,
-    database::{BlockStore, BundleScan},
+    database::{BlockStore, BundleScan, TagCacheStats},
     disk_cache::DiskCache,
-    indexer::index_bundle_content,
+    indexer::{TagPreInterner, index_bundle_content},
     require_bundle_tags,
 };
 
@@ -33,6 +33,7 @@ pub(crate) const CPU_JOBS: usize = 8;
 pub(crate) const BLOCKING_THREADS: usize = INDEX_WORKERS * (crate::MAX_BUNDLE_DEPTH + 1) + CPU_JOBS;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const TAG_CACHE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 struct WorkerStatus {
     chain: &'static str,
@@ -594,12 +595,27 @@ async fn run(
     range: Option<(u64, u64)>,
 ) -> Result<(u64, u64)> {
     let (sender, mut ready) = mpsc::channel(gateway.config.index_downloads);
+    // The caller's connection serves the short completion checks, so a long discovery
+    // scan never delays them. Every worker connection can be checked out at once, so it
+    // also reads the tag cache counters they all share.
+    let check_store = store;
+    let pre_intern = crate::indexer::pre_intern_tags_enabled();
+    // Pre-interning adds dictionary lookups beside the commits, bounded like the writers.
+    let pre_intern_permits = Arc::new(tokio::sync::Semaphore::new(
+        gateway.config.index_writers.max(1),
+    ));
     let mut stores = Vec::with_capacity(INDEX_WORKERS);
-    for _ in 1..INDEX_WORKERS {
-        stores.push(store.reconnect().await?);
+    for _ in 0..INDEX_WORKERS {
+        // Each worker pairs its commit connection with one that resolves the next
+        // batch's tags.
+        let intern_store = if pre_intern {
+            Some(check_store.reconnect().await?)
+        } else {
+            None
+        };
+        stores.push((check_store.reconnect().await?, intern_store));
     }
-    stores.push(store);
-    let produce = download_pending(&gateway, sender, &admission, range);
+    let produce = download_pending(&gateway, &check_store, sender, &admission, range);
     let consume = async {
         let mut roots = 0;
         let mut occurrences = 0;
@@ -607,6 +623,9 @@ async fn run(
         let mut downloads_finished = false;
         let mut snapshots = tokio::time::interval(Duration::from_secs(5));
         snapshots.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tag_cache_samples = tokio::time::interval(TAG_CACHE_LOG_INTERVAL);
+        tag_cache_samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tag_cache_logged = TagCacheStats::default();
         loop {
             if downloads_finished && requests.is_none() && indexing.is_empty() {
                 break;
@@ -633,10 +652,22 @@ async fn run(
                     }
                     continue;
                 }
+                _ = tag_cache_samples.tick() => {
+                    let stats = check_store.tag_cache_stats();
+                    if let Some(summary) = tag_cache_summary(&stats, &tag_cache_logged) {
+                        eprintln!("{summary}");
+                        tag_cache_logged = stats;
+                    }
+                    continue;
+                }
                 Some(result) = indexing.join_next(), if !indexing.is_empty() => {
-                    let (store, id, height, result): (BlockStore, String, u64, Result<u64>) =
-                        result.context("bundle indexing task failed")?;
-                    stores.push(store);
+                    let (worker, id, height, result): (
+                        (BlockStore, Option<BlockStore>),
+                        String,
+                        u64,
+                        Result<u64>,
+                    ) = result.context("bundle indexing task failed")?;
+                    stores.push(worker);
                     admission.status.lock().bundles = if indexing.is_empty() { "idle" } else { "indexing" };
                     match result {
                         Ok(count) => {
@@ -669,12 +700,25 @@ async fn run(
             let id = URL_SAFE_NO_PAD.encode(job.reservation.id);
             let height = job.root.height();
             admission.status.lock().bundles = "indexing";
-            let mut store = stores.pop().expect("available bundle writer");
+            let (mut store, mut intern_store) = stores.pop().expect("available bundle writer");
             let gateway = Arc::clone(&gateway);
+            let pre_intern_permits = Arc::clone(&pre_intern_permits);
             indexing.spawn(crate::BACKGROUND_CPU.scope((), async move {
-                let result = process_job(&gateway, &mut store, job).await;
-                (store, id, height, result)
+                let pre_intern = intern_store.as_mut().map(|store| TagPreInterner {
+                    store,
+                    permits: &pre_intern_permits,
+                });
+                let result = process_job(&gateway, &mut store, pre_intern, job).await;
+                if result.is_err() {
+                    refresh_connections(&mut store, &mut intern_store).await;
+                }
+                ((store, intern_store), id, height, result)
             }));
+        }
+        // A bounded import can finish between samples.
+        let stats = check_store.tag_cache_stats();
+        if let Some(summary) = tag_cache_summary(&stats, &tag_cache_logged) {
+            eprintln!("{summary}");
         }
         Ok((roots, occurrences))
     };
@@ -682,8 +726,40 @@ async fn run(
     Ok(summary)
 }
 
+/// A failed bundle can leave a statement running on either connection, or a connection
+/// that is gone. The next root gets fresh ones instead of queueing behind that.
+async fn refresh_connections(store: &mut BlockStore, intern_store: &mut Option<BlockStore>) {
+    for connection in std::iter::once(store).chain(intern_store) {
+        match connection.reconnect().await {
+            Ok(fresh) => *connection = fresh,
+            // Dropping the abandoned transaction already queued its rollback, so the old
+            // connection stays usable. The next failure tries again.
+            Err(error) => eprintln!("reconnecting a bundle worker connection failed: {error:#}"),
+        }
+    }
+}
+
+/// One line per interval in which the tag dictionary cache was used.
+fn tag_cache_summary(stats: &TagCacheStats, logged: &TagCacheStats) -> Option<String> {
+    let hits = stats.hits.saturating_sub(logged.hits);
+    let lookups = hits + stats.misses.saturating_sub(logged.misses);
+    (lookups > 0).then(|| {
+        format!(
+            "tag_cache hits={} misses={} interval_hit_rate={:.1}% entries={} bytes={} evictions={} invalidations={}",
+            stats.hits,
+            stats.misses,
+            100.0 * hits as f64 / lookups as f64,
+            stats.entries,
+            stats.bytes,
+            stats.evictions,
+            stats.invalidations
+        )
+    })
+}
+
 async fn download_pending(
     gateway: &Gateway,
+    check_store: &BlockStore,
     sender: mpsc::Sender<Job>,
     admission: &Arc<Admission>,
     range: Option<(u64, u64)>,
@@ -853,9 +929,14 @@ async fn download_pending(
                             crate::content::DOWNLOAD_SPOOL.scope(
                                 std::cell::RefCell::new(spool),
                                 async {
-                                    let root =
-                                        fetch_scheduled(gateway, store, &id, &encoded, height)
-                                            .await?;
+                                    let root = fetch_scheduled(
+                                        gateway,
+                                        check_store,
+                                        &id,
+                                        &encoded,
+                                        height,
+                                    )
+                                    .await?;
                                     if let Some(root) = &root {
                                         ensure!(
                                             root.data.bytes.len() == size,
@@ -1054,22 +1135,33 @@ async fn fetch_scheduled(
     .context("retrieving scheduled bundle timed out")?
 }
 
-async fn process_job(gateway: &Gateway, store: &mut BlockStore, job: Job) -> Result<u64> {
+async fn process_job(
+    gateway: &Gateway,
+    store: &mut BlockStore,
+    pre_intern: Option<TagPreInterner<'_>>,
+    job: Job,
+) -> Result<u64> {
     let Job { root, reservation } = job;
     let profile = Arc::clone(&reservation.profile);
     profile.phase(1);
     let result = crate::profiling::scope(Some(Arc::clone(&profile)), async {
         let root = match root {
             JobContent::Streamed { height } => {
-                let count =
-                    crate::indexer::index_streamed_bundle(gateway, store, &reservation.id, height)
-                        .await?;
+                let count = crate::indexer::index_streamed_bundle(
+                    gateway,
+                    store,
+                    pre_intern,
+                    &reservation.id,
+                    height,
+                )
+                .await?;
                 reservation.admission.indexed(count);
                 return Ok(count);
             }
             JobContent::Partial(root) => {
                 let count =
-                    crate::indexer::index_authenticated_bundle(gateway, store, &root).await?;
+                    crate::indexer::index_authenticated_bundle(gateway, store, pre_intern, &root)
+                        .await?;
                 reservation.admission.indexed(count);
                 return Ok(count);
             }
@@ -1085,7 +1177,7 @@ async fn process_job(gateway: &Gateway, store: &mut BlockStore, job: Job) -> Res
             {
                 return Ok(0);
             }
-            let count = index_bundle_content(gateway, store, root).await?;
+            let count = index_bundle_content(gateway, store, pre_intern, root).await?;
             reservation.admission.indexed(count);
             Ok(count)
         })
@@ -1267,6 +1359,30 @@ mod tests {
     }
 
     #[test]
+    fn tag_cache_summary_reports_the_interval_and_skips_idle_ones() {
+        let logged = TagCacheStats {
+            hits: 100,
+            misses: 100,
+            ..TagCacheStats::default()
+        };
+        assert_eq!(tag_cache_summary(&logged, &logged), None);
+        let stats = TagCacheStats {
+            hits: 190,
+            misses: 110,
+            entries: 7,
+            bytes: 4096,
+            evictions: 2,
+            invalidations: 1,
+        };
+        assert_eq!(
+            tag_cache_summary(&stats, &logged).as_deref(),
+            Some(
+                "tag_cache hits=190 misses=110 interval_hit_rate=90.0% entries=7 bytes=4096 evictions=2 invalidations=1"
+            )
+        );
+    }
+
+    #[test]
     fn live_rewind_is_preserved_while_an_older_page_is_outstanding() {
         let cursor = |height| crate::database::BundleCursor {
             height,
@@ -1390,7 +1506,7 @@ mod tests {
             let _reservation = admission.reserve([1; 32], 0).unwrap();
             admission.track_scan([1; 32], 0, None);
             let (sender, _receiver) = mpsc::channel(1);
-            let mut running = Box::pin(download_pending(&gateway, sender, &admission, None));
+            let mut running = Box::pin(download_pending(&gateway, store, sender, &admission, None));
             let failed = async {
                 loop {
                     if admission.status.lock().last_failure.is_some() {
@@ -1473,7 +1589,7 @@ mod tests {
             // Paused, the scheduler loads its cursor and waits before any scan read.
             admission.paused.store(true, Ordering::Relaxed);
             let (sender, _receiver) = mpsc::channel(1);
-            let mut running = Box::pin(download_pending(&gateway, sender, &admission, None));
+            let mut running = Box::pin(download_pending(&gateway, store, sender, &admission, None));
             tokio::select! {
                 result = &mut running => bail!("scheduler exited while paused: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}

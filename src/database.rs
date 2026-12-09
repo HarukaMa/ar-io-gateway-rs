@@ -1,11 +1,22 @@
 pub(crate) mod graphql;
 mod packed_tags;
+mod tag_cache;
 
-use std::{collections::HashSet, net::IpAddr, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    net::IpAddr,
+    sync::{Arc, LazyLock, Weak},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use tokio::{sync::OnceCell, task::JoinHandle, time::timeout};
-use tokio_postgres::{Client, Config, IsolationLevel, NoTls, Row, Transaction, config::Host};
+use tokio_postgres::{
+    Client, Config, IsolationLevel, NoTls, Row, Statement, Transaction, config::Host, types::ToSql,
+};
+
+pub(crate) use tag_cache::TagCacheStats;
+use tag_cache::{Dictionary, TagDictionaryCache};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -119,15 +130,46 @@ const METADATA_BATCH_SIZE: usize = 256;
 pub(crate) const MAX_BUNDLE_BATCH_SIZE: usize = 4096;
 const ROW_BATCH_SIZE: usize = 1_000;
 
-const BUNDLE_OVERLAP: &str = "
-    SELECT key FROM (
-        SELECT key, item_offset,
-               lag(item_offset + item_size) OVER (
-                   PARTITION BY parent_path ORDER BY item_offset, key
-               ) AS previous_end
-        FROM public.item_locations WHERE root_key=$1
-    ) siblings
-    WHERE item_offset < previous_end LIMIT 1";
+const TAG_LOCK_LIMIT: usize = 2048;
+const LOCK_BUNDLE_ROOTS: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended(encode(id, 'hex'), 1))
+    FROM (SELECT id FROM unnest($1::bytea[]) AS roots(id) ORDER BY id) ordered";
+const LOCK_OBJECT_IDS: &str =
+    "SELECT pg_advisory_xact_lock((prefix >> 32)::integer,prefix::bit(32)::integer)
+    FROM (
+        SELECT DISTINCT public.object_id_prefix(incoming.id) AS prefix
+        FROM unnest($1::bytea[]) AS incoming(id)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM public.objects o
+            WHERE public.object_id_prefix(o.id)=public.object_id_prefix(incoming.id)
+              AND o.id=incoming.id AND o.metadata_complete
+        ) ORDER BY prefix
+    ) pending";
+
+static BUNDLE_OVERLAP: LazyLock<String> = LazyLock::new(|| {
+    let neighbors = |parent: &str, partition: &str| {
+        format!(
+            "SELECT n.key FROM inserted n WHERE {partition} AND (
+            n.item_offset < (SELECT s.item_offset + s.item_size FROM public.item_locations s
+                WHERE s.root_key=n.root_key AND {parent} AND s.item_offset<=n.item_offset
+                  AND (s.item_offset,s.key)<(n.item_offset,n.key)
+                ORDER BY s.item_offset DESC,s.key DESC LIMIT 1)
+            OR n.item_offset+n.item_size > (SELECT s.item_offset FROM public.item_locations s
+                WHERE s.root_key=n.root_key AND {parent} AND s.item_offset>=n.item_offset
+                  AND (s.item_offset,s.key)>(n.item_offset,n.key)
+                ORDER BY s.item_offset,s.key LIMIT 1))"
+        )
+    };
+    // Both probes include this transaction's other inserts. Old adjacent pairs did not change.
+    format!(
+        "WITH inserted AS MATERIALIZED (
+            SELECT key,root_key,parent_path,item_offset,item_size FROM public.item_locations
+            WHERE root_key=$1 AND key=ANY($2::bigint[]))
+        {} UNION ALL {} LIMIT 1",
+        neighbors("s.parent_path IS NULL", "n.parent_path IS NULL"),
+        neighbors("s.parent_path=n.parent_path", "n.parent_path IS NOT NULL")
+    )
+});
 
 #[cfg(test)]
 const BUNDLE_TAGS: &str = "
@@ -164,7 +206,8 @@ const BUNDLE_CANDIDATES: &str = "
     )";
 
 const CANONICAL_BUNDLES: &str = "
-    SELECT o.id, p.block_height, o.data_size::text, coalesce(progress.complete, false), candidates.json, o.key
+    SELECT o.id, p.block_height, o.data_size::text, coalesce(progress.complete, false), candidates.json, o.key,
+           p.position, progress.complete
     FROM bundle_candidates candidates
     JOIN public.objects o ON o.key=candidates.object_key
     JOIN public.canonical_placements p ON p.object_key=o.key
@@ -355,12 +398,122 @@ pub(crate) struct CachedChunk {
     pub(crate) source_host: String,
 }
 
+type TagMappings = [BTreeMap<Vec<u8>, i64>; 2];
+
+#[derive(Debug)]
+pub(crate) struct ResolvedBatchTags {
+    keys: TagMappings,
+    source: Weak<TagDictionaryCache>,
+    generation: u64,
+    used_cache: bool,
+}
+
+#[derive(Debug)]
+struct TagMismatch(&'static str);
+
+impl std::fmt::Display for TagMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TagMismatch {}
+
+impl ResolvedBatchTags {
+    fn invalidate_on_error(&self, cache: &TagDictionaryCache, result: &Result<()>) -> bool {
+        let Err(error) = result else { return false };
+        let retry = self.used_cache
+            && error.chain().any(|cause| {
+                cause.is::<TagMismatch>()
+                    || cause
+                        .downcast_ref::<tokio_postgres::Error>()
+                        .and_then(|error| error.code())
+                        == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)
+            });
+        if retry {
+            cache.invalidate_if_generation(self.generation);
+        }
+        retry
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TagEntry<'a> {
+    dictionary: Dictionary,
+    bytes: &'a [u8],
+    digest: [u8; 32],
+}
+
+type PendingTags<'a> = BTreeMap<i64, Vec<TagEntry<'a>>>;
+
+#[derive(Clone, Copy)]
+struct WrittenObject {
+    key: i64,
+    is_new: bool,
+}
+
+type WrittenObjects = BTreeMap<Vec<u8>, WrittenObject>;
+
+struct Occurrence<'a> {
+    location: &'a BundleLocation,
+    object: WrittenObject,
+    parent_key: i64,
+    path: String,
+}
+
+type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
+
+#[derive(Default)]
+struct WriteStatements(HashMap<&'static str, Statement>);
+
+struct BatchSql<'a, 'c> {
+    tx: &'a Transaction<'c>,
+    statements: &'a mut WriteStatements,
+}
+
+impl WriteStatements {
+    fn on<'a, 'c>(&'a mut self, tx: &'a Transaction<'c>) -> BatchSql<'a, 'c> {
+        BatchSql {
+            tx,
+            statements: self,
+        }
+    }
+}
+
+impl BatchSql<'_, '_> {
+    async fn prepare(&mut self, sql: &'static str) -> Result<Statement> {
+        if let Some(statement) = self.statements.0.get(sql) {
+            return Ok(statement.clone());
+        }
+        let statement = self.tx.prepare(sql).await?;
+        self.statements.0.insert(sql, statement.clone());
+        Ok(statement)
+    }
+
+    async fn query(&mut self, sql: &'static str, params: Params<'_>) -> Result<Vec<Row>> {
+        let statement = self.prepare(sql).await?;
+        Ok(self.tx.query(&statement, params).await?)
+    }
+
+    async fn query_opt(&mut self, sql: &'static str, params: Params<'_>) -> Result<Option<Row>> {
+        let statement = self.prepare(sql).await?;
+        Ok(self.tx.query_opt(&statement, params).await?)
+    }
+
+    async fn execute(&mut self, sql: &'static str, params: Params<'_>) -> Result<u64> {
+        let statement = self.prepare(sql).await?;
+        Ok(self.tx.execute(&statement, params).await?)
+    }
+}
+
 pub struct BlockStore {
     client: Client,
     driver: JoinHandle<()>,
     connection_config: Config,
     // Connections can open before the cache schema is migrated.
     cached_chunk_statement: OnceCell<tokio_postgres::Statement>,
+    tag_cache: Arc<TagDictionaryCache>,
+    write_statements: WriteStatements,
 }
 
 impl Drop for BlockStore {
@@ -542,6 +695,7 @@ impl BlockStore {
 
     pub async fn connect(url: &str) -> Result<Self> {
         let config = local_config(url)?;
+        let tag_cache = Arc::new(TagDictionaryCache::from_env()?);
         let (client, connection) = timeout(CONNECT_TIMEOUT, config.connect(NoTls))
             .await
             .context("PostgreSQL connection timed out")?
@@ -555,6 +709,8 @@ impl BlockStore {
             driver,
             connection_config: config,
             cached_chunk_statement: OnceCell::new(),
+            tag_cache,
+            write_statements: WriteStatements::default(),
         })
     }
 
@@ -570,7 +726,13 @@ impl BlockStore {
             driver,
             connection_config: self.connection_config.clone(),
             cached_chunk_statement: OnceCell::new(),
+            tag_cache: Arc::clone(&self.tag_cache),
+            write_statements: WriteStatements::default(),
         })
+    }
+
+    pub(crate) fn tag_cache_stats(&self) -> TagCacheStats {
+        self.tag_cache.stats()
     }
 
     pub(crate) async fn cache_maintenance_connection(&self) -> Result<Self> {
@@ -1755,6 +1917,35 @@ impl BlockStore {
             object.kind == 0 && transaction_ids.contains(&object.id),
             "bundle root is absent from authenticated block membership"
         );
+        let objects = std::slice::from_ref(object);
+        let mut tags = self.intern_tags_owned(objects).await?;
+        loop {
+            let result = self
+                .write_bundle_root(
+                    block,
+                    timestamp,
+                    transaction_ids,
+                    source,
+                    objects,
+                    &tags.keys,
+                )
+                .await;
+            if !tags.invalidate_on_error(&self.tag_cache, &result) {
+                return result;
+            }
+            tags = self.intern_tags(objects, false).await?;
+        }
+    }
+
+    async fn write_bundle_root(
+        &mut self,
+        block: &IndexBlock,
+        timestamp: u64,
+        transaction_ids: &[Vec<u8>],
+        source: &str,
+        objects: &[ObjectMetadata],
+        tags: &TagMappings,
+    ) -> Result<()> {
         let transaction = self
             .client
             .build_transaction()
@@ -1774,7 +1965,8 @@ impl BlockStore {
             "trusted node source does not match stored import"
         );
         Self::write_block_metadata(&transaction, block, timestamp, transaction_ids).await?;
-        Self::write_objects(&transaction, std::slice::from_ref(object)).await?;
+        Self::write_objects_with_keys(&mut self.write_statements.on(&transaction), objects, tags)
+            .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -2303,12 +2495,25 @@ impl BlockStore {
             .is_some_and(|(_, _, complete, _)| complete))
     }
 
+    #[cfg(test)]
     pub(crate) async fn commit_bundle_batch(
         &mut self,
         root_id: &[u8],
         objects: &[ObjectMetadata],
         locations: &[BundleLocation],
         complete: bool,
+    ) -> Result<()> {
+        self.commit_bundle_batch_with_tags(root_id, objects, locations, complete, None)
+            .await
+    }
+
+    pub(crate) async fn commit_bundle_batch_with_tags(
+        &mut self,
+        root_id: &[u8],
+        objects: &[ObjectMetadata],
+        locations: &[BundleLocation],
+        complete: bool,
+        pre_interned: Option<ResolvedBatchTags>,
     ) -> Result<()> {
         ensure!(root_id.len() == 32, "bundle root ID must be 32 bytes");
         ensure!(
@@ -2327,6 +2532,10 @@ impl BlockStore {
             .iter()
             .map(|object| (object.id.as_slice(), object))
             .collect();
+        let located: HashSet<&[u8]> = locations
+            .iter()
+            .map(|location| location.id.as_slice())
+            .collect();
         for object in objects {
             ensure!(
                 object.kind == 1
@@ -2339,7 +2548,7 @@ impl BlockStore {
                 "bundle metadata must describe data items"
             );
             ensure!(
-                locations.iter().any(|location| location.id == object.id),
+                located.contains(object.id.as_slice()),
                 "bundle metadata has no occurrence"
             );
         }
@@ -2372,54 +2581,64 @@ impl BlockStore {
                 "bundle occurrence has an invalid parent"
             );
         }
-        let dictionary_keys = self.intern_tags(objects).await?;
-        let (transaction, root_key, was_complete) =
+        let mut tags = match pre_interned {
+            Some(mut tags)
+                if tags.source.ptr_eq(&Arc::downgrade(&self.tag_cache))
+                    && tags.generation == self.tag_cache.generation() =>
+            {
+                // A committed lookahead result may also have gone stale while queued.
+                tags.used_cache = tags.keys.iter().any(|map| !map.is_empty());
+                tags
+            }
+            Some(_) => self.intern_tags(objects, false).await?,
+            None => self.intern_tags_owned(objects).await?,
+        };
+        loop {
+            let result = self
+                .write_bundle_batch(root_id, objects, &locations, complete, &tags.keys)
+                .await;
+            if !tags.invalidate_on_error(&self.tag_cache, &result) {
+                return result;
+            }
+            tags = self.intern_tags(objects, false).await?;
+        }
+    }
+
+    async fn write_bundle_batch(
+        &mut self,
+        root_id: &[u8],
+        objects: &[ObjectMetadata],
+        locations: &[&BundleLocation],
+        complete: bool,
+        tags: &TagMappings,
+    ) -> Result<()> {
+        let transaction = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let mut sql = self.write_statements.on(&transaction);
+        let (root_key, height, position, was_complete) =
             crate::profiling::measure(crate::profiling::Stage::MetadataAdmission, async {
-                let transaction = self
-                    .client
-                    .build_transaction()
-                    .isolation_level(IsolationLevel::ReadCommitted)
-                    .start()
-                    .await?;
-                // Cold HDD index pages can push a full batch past the 15s connection
-                // default. The commit's request timeout still bounds the whole batch.
-                transaction
-                    .batch_execute("SET LOCAL statement_timeout='60s'")
-                    .await?;
-                let checkpoint: i64 = transaction
-                    .query_one(
-                        "SELECT checkpoint_height FROM public.block_index_state WHERE singleton",
-                        &[],
-                    )
-                    .await?
-                    .try_get(0)?;
-                let lookup = bundle_lookup_sql();
-                let mut root = transaction
-                    .query_opt(&lookup, &[&root_id])
-                    .await?
+                transaction.batch_execute("SET LOCAL statement_timeout='60s'").await?;
+                // Stable placements cannot be rewound. Otherwise acquire the chain guard before the root lock.
+                sql.query_opt("SELECT s.singleton FROM public.block_index_state s
+                    WHERE s.singleton AND NOT EXISTS (
+                        SELECT 1 FROM public.objects o JOIN public.canonical_placements p ON p.object_key=o.key
+                        WHERE public.object_id_prefix(o.id)=public.object_id_prefix($1) AND o.id=$1
+                          AND p.block_height<=s.checkpoint_height)
+                    FOR KEY SHARE OF s", &[&root_id]).await?;
+                let roots: &[&[u8]] = &[root_id];
+                sql.query(LOCK_BUNDLE_ROOTS, &[&roots]).await?;
+                // Read both canonical membership and progress after waiting. Pin the exact placement for new items.
+                static ROOT: LazyLock<String> = LazyLock::new(|| bundle_lookup_sql() + " FOR SHARE OF p");
+                let root = sql.query_opt(&ROOT, &[&root_id]).await?
                     .context("bundle root lacks completed canonical metadata")?;
-                let unstable = root.try_get::<_, i64>(1)? > checkpoint;
-                if unstable {
-                    // Exclude rewind's FOR UPDATE while allowing non-key progress updates.
-                    transaction
-                .query_one(
-                    "SELECT singleton FROM public.block_index_state WHERE singleton FOR KEY SHARE",
-                    &[],
-                )
-                .await?;
-                }
-                Self::lock_bundle_roots(&transaction, &[root_id]).await?;
-                if unstable {
-                    // A reorg may have completed while we waited for the chain guard.
-                    root = transaction
-                        .query_opt(&lookup, &[&root_id])
-                        .await?
-                        .context("bundle root lacks completed canonical metadata")?;
-                }
                 let root_key: i64 = root.try_get(5)?;
                 let root_size: u128 = root.try_get::<_, String>(2)?.parse()?;
                 let root_json: bool = root.try_get(4)?;
-                for location in &locations {
+                for location in locations {
                     if location.path.len() == 1 {
                         ensure!(
                             location.json == root_json
@@ -2431,113 +2650,196 @@ impl BlockStore {
                         );
                     }
                 }
-                let was_complete: bool = transaction
-                    .query_one(
-                        "INSERT INTO public.bundle_progress AS stored (root_key) VALUES ($1)
-             ON CONFLICT (root_key) DO UPDATE SET complete=stored.complete RETURNING complete",
-                        &[&root_key],
-                    )
-                    .await?
-                    .try_get(0)?;
-                Ok((transaction, root_key, was_complete))
-            })
-            .await?;
-        let keys =
-            Self::write_objects_with_keys(&transaction, objects, Some(dictionary_keys)).await?;
-        crate::profiling::measure(crate::profiling::Stage::BundlePlacement, async {
-        let ids: Vec<_> = locations
-            .iter()
-            .map(|location| location.id.as_slice())
-            .collect();
-        let parents: Vec<_> = locations
-            .iter()
-            .map(|location| location.parent_id.as_slice())
-            .collect();
-        let paths: Vec<_> = locations
-            .iter()
-            .map(|location| {
-                format!(
-                    "{{{}}}",
-                    location
-                        .path
-                        .iter()
-                        .map(u128::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            })
-            .collect();
-        let item_offsets: Vec<_> = locations
-            .iter()
-            .map(|location| location.item_offset.to_string())
-            .collect();
-        let item_sizes: Vec<_> = locations
-            .iter()
-            .map(|location| location.item_size.to_string())
-            .collect();
-        let data_offsets: Vec<_> = locations
-            .iter()
-            .map(|location| location.data_offset.to_string())
-            .collect();
-        let formats: Vec<_> = locations.iter().map(|location| location.json).collect();
-        const INPUT: &str = "unnest($2::bytea[], $3::bytea[], $4::text[], $5::text[],
-            $6::text[], $7::text[], $8::boolean[]) AS incoming(
-            id, parent_id, path, item_offset, item_size, data_offset, json)";
-        let parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
-            &root_key,
-            &ids,
-            &parents,
-            &paths,
-            &item_offsets,
-            &item_sizes,
-            &data_offsets,
-            &formats,
-        ];
-        let inserted = transaction
-            .query(
-                &format!(
-                    "INSERT INTO public.item_locations
-                (object_key, parent_key, root_key, path, item_offset, item_size, data_offset, json)
-             SELECT o.key, p.key, $1, incoming.path::numeric[],
-                incoming.item_offset::public.uint128, incoming.item_size::public.uint128,
-                incoming.data_offset::public.uint128, incoming.json
-             FROM {INPUT}
-             JOIN public.objects o ON public.object_id_prefix(o.id)=public.object_id_prefix(incoming.id)
-               AND o.id=incoming.id AND o.kind=1 AND o.metadata_complete
-             JOIN public.objects p ON public.object_id_prefix(p.id)=public.object_id_prefix(incoming.parent_id)
-               AND p.id=incoming.parent_id AND p.metadata_complete
-             ORDER BY incoming.path::numeric[]
-             ON CONFLICT (root_key, path) DO NOTHING RETURNING key"
+                let progress: Option<bool> = root.try_get(7)?;
+                let initially_complete = complete && locations.is_empty();
+                if progress.is_none() {
+                    sql.execute("INSERT INTO public.bundle_progress (root_key,complete) VALUES ($1,$2)",
+                        &[&root_key, &initially_complete]).await?;
+                }
+                Ok((root_key, root.try_get::<_, i64>(1)?, root.try_get::<_, i32>(6)?,
+                    progress.unwrap_or(initially_complete)))
+            }).await?;
+        if !locations.is_empty() {
+            let keys = Self::write_objects_with_keys(&mut sql, objects, tags).await?;
+            crate::profiling::measure(
+                crate::profiling::Stage::BundlePlacement,
+                Self::write_occurrences(
+                    &mut sql,
+                    root_id,
+                    root_key,
+                    height,
+                    position,
+                    was_complete,
+                    &keys,
+                    locations,
                 ),
-                parameters,
             )
             .await?;
+        }
+        if complete && !was_complete {
+            let updated = sql.execute("UPDATE public.bundle_progress SET complete=true WHERE root_key=$1 AND NOT complete",
+                &[&root_key]).await?;
+            ensure!(updated == 1, "bundle progress changed during ingestion");
+        }
+        crate::profiling::measure(crate::profiling::Stage::MetadataCommit, async {
+            transaction.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn query_occurrences(
+        sql: &mut BatchSql<'_, '_>,
+        statement: &'static str,
+        root_key: i64,
+        rows: &[&Occurrence<'_>],
+    ) -> Result<Vec<Row>> {
+        let objects: Vec<_> = rows.iter().map(|row| row.object.key).collect();
+        let parents: Vec<_> = rows.iter().map(|row| row.parent_key).collect();
+        let paths: Vec<_> = rows.iter().map(|row| row.path.as_str()).collect();
+        let offsets: Vec<_> = rows
+            .iter()
+            .map(|row| row.location.item_offset.to_string())
+            .collect();
+        let sizes: Vec<_> = rows
+            .iter()
+            .map(|row| row.location.item_size.to_string())
+            .collect();
+        let data: Vec<_> = rows
+            .iter()
+            .map(|row| row.location.data_offset.to_string())
+            .collect();
+        let json: Vec<_> = rows.iter().map(|row| row.location.json).collect();
+        sql.query(
+            statement,
+            &[
+                &root_key, &objects, &parents, &paths, &offsets, &sizes, &data, &json,
+            ],
+        )
+        .await
+    }
+
+    async fn write_occurrences(
+        sql: &mut BatchSql<'_, '_>,
+        root_id: &[u8],
+        root_key: i64,
+        height: i64,
+        position: i32,
+        was_complete: bool,
+        keys: &WrittenObjects,
+        locations: &[&BundleLocation],
+    ) -> Result<()> {
+        let missing_parents: BTreeSet<_> = locations
+            .iter()
+            .map(|location| location.parent_id.as_slice())
+            .filter(|&id| id != root_id && !keys.contains_key(id))
+            .collect();
+        let mut parents = HashMap::new();
+        if !missing_parents.is_empty() {
+            let ids: Vec<_> = missing_parents.into_iter().collect();
+            for row in sql.query("SELECT o.id,o.key FROM unnest($1::bytea[]) requested(id)
+                    JOIN public.objects o ON public.object_id_prefix(o.id)=public.object_id_prefix(requested.id)
+                      AND o.id=requested.id AND o.metadata_complete", &[&ids]).await? {
+                parents.insert(row.try_get::<_, Vec<u8>>(0)?, row.try_get::<_, i64>(1)?);
+            }
+        }
+        let rows = locations
+            .iter()
+            .map(|&location| {
+                let parent_key = if location.parent_id == root_id {
+                    root_key
+                } else if let Some(parent) = keys.get(&location.parent_id) {
+                    parent.key
+                } else {
+                    *parents
+                        .get(&location.parent_id)
+                        .context("missing bundle parent")?
+                };
+                Ok(Occurrence {
+                    location,
+                    object: *keys
+                        .get(&location.id)
+                        .context("bundle occurrence lacks verified object")?,
+                    parent_key,
+                    path: format!(
+                        "{{{}}}",
+                        location
+                            .path
+                            .iter()
+                            .map(u128::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        const INPUT: &str = "unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[],
+            $6::text[], $7::text[], $8::boolean[]) AS incoming(
+            object_key, parent_key, path, item_offset, item_size, data_offset, json)";
+        static INSERT: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "INSERT INTO public.item_locations
+                (object_key, parent_key, root_key, path, item_offset, item_size, data_offset, json)
+             SELECT object_key, parent_key, $1, path::numeric[], item_offset::public.uint128,
+                    item_size::public.uint128, data_offset::public.uint128, json
+             FROM {INPUT} ORDER BY path::numeric[]
+             ON CONFLICT (root_key,path) DO NOTHING RETURNING key,object_key,path::text"
+            )
+        });
+        static MATCH: LazyLock<String> = LazyLock::new(|| {
+            format!(
+            "SELECT l.key FROM {INPUT}
+             JOIN public.item_locations l ON l.root_key=$1 AND l.path=incoming.path::numeric[]
+             WHERE ROW(l.object_key,l.parent_key,l.item_offset,l.item_size,l.data_offset,l.json)
+                IS NOT DISTINCT FROM ROW(incoming.object_key,incoming.parent_key,incoming.item_offset::numeric,
+                    incoming.item_size::numeric,incoming.data_offset::numeric,incoming.json)"
+        )
+        });
+        let all: Vec<_> = rows.iter().collect();
+        let inserted = Self::query_occurrences(sql, &INSERT, root_key, &all).await?;
         ensure!(
             !was_complete || inserted.is_empty(),
             "completed bundle cannot acquire new occurrences"
         );
-        let matched = transaction
-            .query(
-                &format!(
-                    "SELECT l.key FROM {INPUT}
-             JOIN public.item_locations l ON l.root_key=$1 AND l.path=incoming.path::numeric[]
-             JOIN public.objects o ON o.key=l.object_key
-             JOIN public.objects p ON p.key=l.parent_key
-             WHERE ROW(o.id, p.id, l.path, l.item_offset, l.item_size, l.data_offset, l.json)
-                IS NOT DISTINCT FROM ROW(incoming.id, incoming.parent_id, incoming.path::numeric[],
-                    incoming.item_offset::numeric, incoming.item_size::numeric,
-                    incoming.data_offset::numeric, incoming.json)"
-                ),
-                parameters,
-            )
-            .await?;
-        ensure!(
-            matched.len() == locations.len(),
-            "conflicting immutable bundle occurrence or missing parent"
-        );
-        let conflict = transaction
-            .query_opt(
-                &format!(
+        let mut inserted_paths = HashMap::with_capacity(inserted.len());
+        let mut new_locations = Vec::with_capacity(inserted.len());
+        for row in inserted {
+            let key: i64 = row.try_get(0)?;
+            new_locations.push(key);
+            inserted_paths.insert(
+                row.try_get::<_, String>(2)?,
+                (key, row.try_get::<_, i64>(1)?),
+            );
+        }
+        let mut first_inserted = HashMap::new();
+        let mut existing = Vec::new();
+        // The input is already sorted by numeric path, not its wire representation.
+        for row in all {
+            if let Some(&(location_key, object_key)) = inserted_paths.get(&row.path) {
+                ensure!(
+                    object_key == row.object.key,
+                    "conflicting inserted bundle occurrence"
+                );
+                first_inserted.entry(object_key).or_insert(location_key);
+            } else {
+                existing.push(row);
+            }
+        }
+        if !existing.is_empty() {
+            let matched = Self::query_occurrences(sql, &MATCH, root_key, &existing).await?;
+            ensure!(
+                matched.len() == existing.len(),
+                "conflicting immutable bundle occurrence or missing parent"
+            );
+        }
+        let nested: Vec<_> = rows
+            .iter()
+            .filter(|row| row.location.path.len() > 1)
+            .map(|row| row.path.as_str())
+            .collect();
+        if !nested.is_empty() {
+            static ANCESTRY: LazyLock<String> = LazyLock::new(|| {
+                format!(
                     "WITH selected_locations AS MATERIALIZED (
                  SELECT l.key,l.parent_key,l.root_key,l.parent_path,l.item_offset,l.item_size,l.json
                  FROM unnest($2::text[]) incoming(path)
@@ -2562,138 +2864,133 @@ impl BlockStore {
                  OR (l.parent_path IS NOT NULL AND p.object_key IS DISTINCT FROM l.parent_key)
                  OR l.item_offset + l.item_size > requested.data_size)
              LIMIT 1"
-                ),
-                &[&root_key, &paths],
-            )
-            .await?;
-        ensure!(
-            conflict.is_none(),
-            "invalid nested bundle parent, format or offsets"
-        );
-        let conflict = transaction.query_opt(BUNDLE_OVERLAP, &[&root_key]).await?;
-        ensure!(conflict.is_none(), "overlapping bundle siblings");
-        let new_locations: Vec<i64> = inserted
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<std::result::Result<_, _>>()?;
-        Self::refresh_bundle_placements(&transaction, &keys, &new_locations).await?;
-        if complete {
-            transaction
-                .execute(
-                    "UPDATE public.bundle_progress SET complete=true WHERE root_key=$1",
-                    &[&root_key],
                 )
-                .await?;
+            });
+            let conflict = sql.query_opt(&ANCESTRY, &[&root_key, &nested]).await?;
+            ensure!(
+                conflict.is_none(),
+                "invalid nested bundle parent, format or offsets"
+            );
         }
-            Ok(())
-        })
-        .await?;
-        crate::profiling::measure(crate::profiling::Stage::MetadataCommit, async {
-            transaction.commit().await?;
-            Ok(())
-        })
-        .await
+        if !new_locations.is_empty() {
+            let conflict = sql
+                .query_opt(&BUNDLE_OVERLAP, &[&root_key, &new_locations])
+                .await?;
+            ensure!(conflict.is_none(), "overlapping bundle siblings");
+        }
+        Self::write_bundle_placements(sql, keys, &first_inserted, height, position).await
     }
 
-    async fn refresh_bundle_placements(
-        transaction: &Transaction<'_>,
-        keys: &[i64],
-        new_locations: &[i64],
+    async fn write_bundle_placements(
+        sql: &mut BatchSql<'_, '_>,
+        objects: &WrittenObjects,
+        first_inserted: &HashMap<i64, i64>,
+        height: i64,
+        position: i32,
     ) -> Result<()> {
-        if keys.is_empty() && new_locations.is_empty() {
-            return Ok(());
-        }
-        // The chain join is bounded to the batch's distinct roots, so one chunk covers a full batch.
-        const PLACEMENT_BATCH_SIZE: usize = MAX_BUNDLE_BATCH_SIZE;
-        // Each chunk receives only its own new locations; probing the whole batch per chunk dominated.
-        let mut chunk_locations: std::collections::HashMap<i64, Vec<i64>> =
-            std::collections::HashMap::new();
-        for row in transaction
-            .query(
-                "SELECT key,object_key FROM public.item_locations WHERE key=ANY($1::bigint[])",
-                &[&new_locations],
-            )
-            .await?
-        {
-            chunk_locations
-                .entry(row.try_get(1)?)
-                .or_default()
-                .push(row.try_get(0)?);
-        }
-        let located: Vec<i64> = chunk_locations.keys().copied().collect();
-        // Order the whole target set before slicing, including targets known only by location.
-        let keys: Vec<i64> = transaction
-            .query(
-                "SELECT o.key FROM public.objects o
-                 JOIN (
-                     SELECT unnest($1::bigint[]) AS object_key
-                     UNION
-                     SELECT unnest($2::bigint[])
-                 ) requested ON requested.object_key=o.key
-                 ORDER BY o.id",
-                &[&keys, &located],
-            )
-            .await?
-            .into_iter()
-            .map(|row| row.get(0))
-            .collect();
-        for keys in keys.chunks(PLACEMENT_BATCH_SIZE) {
-            let new_locations: Vec<i64> = keys
-                .iter()
-                .filter_map(|key| chunk_locations.get(key))
-                .flatten()
-                .copied()
-                .collect();
-            transaction.execute(
-            "WITH pending AS MATERIALIZED (
-                 SELECT k FROM unnest($2::bigint[]) k
-                 WHERE NOT EXISTS (SELECT 1 FROM public.canonical_placements p WHERE p.object_key=k)
-             ), roots AS MATERIALIZED (
-                 SELECT DISTINCT l.root_key FROM public.item_locations l
-                 WHERE l.object_key IN (SELECT k FROM pending)
-             ), chain AS MATERIALIZED (
-                 SELECT roots.root_key, member.height, member.position FROM roots
-                 CROSS JOIN LATERAL (
-                     SELECT cb.height, bt.position
-                     FROM public.block_transactions bt
-                     JOIN public.blocks b ON b.hash=bt.block_hash AND b.timestamp IS NOT NULL
-                     JOIN public.canonical_blocks cb ON cb.height=b.height AND cb.block_hash=b.hash
-                     JOIN public.block_index_state s
-                       ON s.singleton AND cb.height > s.start_height AND cb.height <= s.imported_through
-                     WHERE bt.object_key=roots.root_key
-                 ) member
-             ), candidates AS (
-                 SELECT l.object_key, root.block_height AS height, root.position, l.key, l.path
-                 FROM public.item_locations l
-                 JOIN public.canonical_placements root ON root.object_key=l.root_key
-                 WHERE l.key=ANY($1::bigint[]) AND l.object_key=ANY($2::bigint[]) AND EXISTS (
-                     SELECT 1 FROM public.canonical_placements p WHERE p.object_key=l.object_key
-                 )
-                 UNION ALL
-                 SELECT l.object_key, chain.height, chain.position, l.key, l.path
-                 FROM public.item_locations l
-                 JOIN chain ON chain.root_key=l.root_key
-                 WHERE l.object_key IN (SELECT k FROM pending)
-             )
-             INSERT INTO public.canonical_placements AS stored
-                (object_key, block_height, position, location_key, kind, id)
-             SELECT candidate.object_key, candidate.height, candidate.position, candidate.key, o.kind, o.id
-             FROM (
-                 SELECT DISTINCT ON (object_key) object_key, height, position, key
-                 FROM candidates ORDER BY object_key, height, position, path
-             ) candidate JOIN public.objects o ON o.key=candidate.object_key
-             ORDER BY o.id
+        const INPUT: &str = "requested AS MATERIALIZED (
+            SELECT * FROM unnest($1::bigint[], $2::bytea[], $3::bigint[], $6::boolean[])
+                r(object_key,id,inserted_key,is_new))";
+        const DIRECT: &str =
+            "SELECT object_key,id,$4::bigint AS height,$5::integer AS position,inserted_key AS key
+            FROM requested WHERE is_new";
+        // Match the schema's placement-filter trigger and backfill: lock all object keys in full ID order.
+        const UPSERT: &str = "INSERT INTO public.canonical_placements AS stored
+                (object_key,block_height,position,location_key,kind,id)
+             SELECT object_key,height,position,key,1,id FROM candidates ORDER BY id,object_key
              ON CONFLICT (object_key) DO UPDATE SET block_height=EXCLUDED.block_height,
                  position=EXCLUDED.position, location_key=EXCLUDED.location_key,
                  kind=EXCLUDED.kind, id=EXCLUDED.id
              WHERE ROW(EXCLUDED.block_height, EXCLUDED.position,
                        (SELECT path FROM public.item_locations WHERE key=EXCLUDED.location_key))
                  < ROW(stored.block_height, stored.position,
-                       (SELECT path FROM public.item_locations WHERE key=stored.location_key))",
-            &[&new_locations, &keys],
-        ).await?;
+                       (SELECT path FROM public.item_locations WHERE key=stored.location_key))";
+        static NEW: LazyLock<String> =
+            LazyLock::new(|| format!("WITH {INPUT}, candidates AS ({DIRECT}) {UPSERT}"));
+        // ON CONFLICT locks its target even when the UPDATE predicate is false.
+        // A replay with the exact canonical winner needs no placement write or lock.
+        static MIXED: LazyLock<String> = LazyLock::new(|| {
+            format!(
+            "WITH {INPUT}, old AS MATERIALIZED (
+                 SELECT object_key,id,inserted_key IS NOT NULL AS changed FROM requested WHERE NOT is_new),
+             roots AS MATERIALIZED (
+                 SELECT DISTINCT l.root_key FROM public.item_locations l JOIN old USING(object_key)
+             ), chain AS MATERIALIZED (
+                 SELECT roots.root_key,cb.height,bt.position FROM roots
+                 JOIN public.block_transactions bt ON bt.object_key=roots.root_key
+                 JOIN public.blocks b ON b.hash=bt.block_hash AND b.timestamp IS NOT NULL
+                 JOIN public.canonical_blocks cb ON cb.height=b.height AND cb.block_hash=b.hash
+                 JOIN public.block_index_state s
+                   ON s.singleton AND cb.height>s.start_height AND cb.height<=s.imported_through
+             ), earliest AS (
+                 SELECT DISTINCT ON (l.object_key) l.object_key,old.id,chain.height,chain.position,l.key,old.changed
+                 FROM old JOIN public.item_locations l USING(object_key) JOIN chain USING(root_key)
+                 ORDER BY l.object_key,chain.height,chain.position,l.path
+             ), candidates AS (
+                 SELECT e.object_key,e.id,e.height,e.position,e.key FROM earliest e
+                 WHERE e.changed OR NOT EXISTS (
+                     SELECT 1 FROM public.canonical_placements p WHERE p.object_key=e.object_key
+                       AND p.block_height=e.height AND p.position=e.position AND p.location_key=e.key
+                       AND p.kind=1 AND p.id=e.id)
+                 UNION ALL {DIRECT}
+             ) {UPSERT}"
+        )
+        });
+        let mut keys = Vec::with_capacity(objects.len());
+        let mut ids = Vec::with_capacity(objects.len());
+        let mut locations = Vec::with_capacity(objects.len());
+        let mut is_new = Vec::with_capacity(objects.len());
+        for (id, object) in objects {
+            keys.push(object.key);
+            ids.push(id.as_slice());
+            let inserted = first_inserted.get(&object.key).copied();
+            ensure!(
+                !object.is_new || inserted.is_some(),
+                "new object has no inserted occurrence"
+            );
+            locations.push(inserted);
+            is_new.push(object.is_new);
         }
+        let statement = if is_new.iter().all(|&inserted| inserted) {
+            &*NEW
+        } else {
+            &*MIXED
+        };
+        sql.execute(
+            statement,
+            &[&keys, &ids, &locations, &height, &position, &is_new],
+        )
+        .await?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn refresh_bundle_placements(
+        transaction: &Transaction<'_>,
+        keys: &[i64],
+        locations: &[i64],
+    ) -> Result<()> {
+        let mut objects = WrittenObjects::new();
+        let mut first_inserted = HashMap::new();
+        for row in transaction.query("WITH inserted AS (
+                    SELECT DISTINCT ON(object_key) object_key,key FROM public.item_locations
+                    WHERE key=ANY($2::bigint[]) ORDER BY object_key,path)
+                SELECT o.id,o.key,i.key FROM public.objects o LEFT JOIN inserted i ON i.object_key=o.key
+                WHERE o.key=ANY($1::bigint[]) OR i.key IS NOT NULL", &[&keys, &locations]).await? {
+            let key = row.try_get(1)?;
+            objects.insert(row.try_get(0)?, WrittenObject { key, is_new: false });
+            if let Some(location) = row.try_get::<_, Option<i64>>(2)? {
+                first_inserted.insert(key, location);
+            }
+        }
+        Self::write_bundle_placements(
+            &mut WriteStatements::default().on(transaction),
+            &objects,
+            &first_inserted,
+            0,
+            0,
+        )
+        .await
     }
 
     async fn refresh_item_placements(transaction: &Transaction<'_>, keys: &[i64]) -> Result<()> {
@@ -2727,33 +3024,13 @@ impl BlockStore {
 
     async fn lock_bundle_roots(transaction: &Transaction<'_>, ids: &[&[u8]]) -> Result<()> {
         // Serialize root membership changes with indexing, including roots with no progress row yet.
-        transaction
-            .query(
-                "SELECT pg_advisory_xact_lock(hashtextextended(encode(id, 'hex'), 1))
-             FROM (SELECT id FROM unnest($1::bytea[]) AS roots(id) ORDER BY id) ordered",
-                &[&ids],
-            )
-            .await?;
+        transaction.query(LOCK_BUNDLE_ROOTS, &[&ids]).await?;
         Ok(())
     }
 
     async fn lock_object_ids(transaction: &Transaction<'_>, ids: &[&[u8]]) -> Result<()> {
         // A separate statement gives waiting writers a fresh snapshot before checking full IDs.
-        transaction
-            .query(
-                "SELECT pg_advisory_xact_lock((prefix >> 32)::integer,prefix::bit(32)::integer)
-                 FROM (
-                     SELECT DISTINCT public.object_id_prefix(incoming.id) AS prefix
-                     FROM unnest($1::bytea[]) AS incoming(id)
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM public.objects o
-                         WHERE public.object_id_prefix(o.id)=public.object_id_prefix(incoming.id)
-                           AND o.id=incoming.id AND o.metadata_complete
-                     ) ORDER BY prefix
-                 ) pending",
-                &[&ids],
-            )
-            .await?;
+        transaction.query(LOCK_OBJECT_IDS, &[&ids]).await?;
         Ok(())
     }
 
@@ -2989,8 +3266,22 @@ impl BlockStore {
     }
 
     pub(crate) async fn record_objects(&mut self, objects: &[ObjectMetadata]) -> Result<()> {
+        let mut tags = self.intern_tags_owned(objects).await?;
+        loop {
+            let result = self.write_transaction_objects(objects, &tags.keys).await;
+            if !tags.invalidate_on_error(&self.tag_cache, &result) {
+                return result;
+            }
+            tags = self.intern_tags(objects, false).await?;
+        }
+    }
+
+    async fn write_transaction_objects(
+        &mut self,
+        objects: &[ObjectMetadata],
+        tags: &TagMappings,
+    ) -> Result<()> {
         let ids: Vec<_> = objects.iter().map(|object| object.id.as_slice()).collect();
-        let dictionary_keys = self.intern_tags(objects).await?;
         let transaction = crate::profiling::measure(
             crate::profiling::Stage::MetadataAdmission,
             async {
@@ -3001,7 +3292,7 @@ impl BlockStore {
             .start()
             .await?;
         // Stable placements cannot be removed by a reorg. Guard only unknown or unstable membership.
-        transaction
+        self.write_statements.on(&transaction)
             .query_opt(
                 "SELECT s.singleton FROM public.block_index_state s
                  WHERE s.singleton AND EXISTS (
@@ -3018,7 +3309,8 @@ impl BlockStore {
             },
         )
         .await?;
-        Self::write_objects_with_keys(&transaction, objects, Some(dictionary_keys)).await?;
+        Self::write_objects_with_keys(&mut self.write_statements.on(&transaction), objects, tags)
+            .await?;
         crate::profiling::measure(crate::profiling::Stage::MetadataCommit, async {
             transaction.commit().await?;
             Ok(())
@@ -3026,82 +3318,42 @@ impl BlockStore {
         .await
     }
 
+    #[cfg(test)]
     async fn write_objects(
         transaction: &Transaction<'_>,
         objects: &[ObjectMetadata],
     ) -> Result<Vec<i64>> {
-        Self::write_objects_with_keys(transaction, objects, None).await
+        let mut statements = WriteStatements::default();
+        let mut sql = statements.on(transaction);
+        let mut mappings = TagMappings::default();
+        let mut missing = PendingTags::new();
+        for (dictionary, entries) in
+            Dictionary::BOTH
+                .into_iter()
+                .zip(Self::tag_inputs(objects, None, 0, &mut mappings))
+        {
+            Self::lookup_dictionary(&mut sql, dictionary, &entries, &mut mappings, &mut missing)
+                .await?;
+        }
+        Self::resolve_tags(
+            &mut sql,
+            &missing.into_iter().collect::<Vec<_>>(),
+            &mut mappings,
+        )
+        .await?;
+        Ok(Self::write_objects_with_keys(&mut sql, objects, &mappings)
+            .await?
+            .into_values()
+            .map(|object| object.key)
+            .collect())
     }
 
-    // `dictionary_keys` must come from resolve_tags over these same objects.
-    async fn write_objects_with_keys<'a>(
-        transaction: &Transaction<'_>,
-        objects: &'a [ObjectMetadata],
-        dictionary_keys: Option<[std::collections::BTreeMap<&'a [u8], i64>; 2]>,
-    ) -> Result<Vec<i64>> {
-        ensure!(
-            objects.len() <= MAX_BUNDLE_BATCH_SIZE,
-            "metadata batch exceeds {MAX_BUNDLE_BATCH_SIZE} objects"
-        );
-        if objects.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (objects, completed, keys) = crate::profiling::measure(
-            crate::profiling::Stage::MetadataObjects,
-            async {
-        let mut objects: Vec<_> = objects.iter().collect();
-        objects.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        for pair in objects.windows(2) {
-            ensure!(
-                pair[0].id != pair[1].id || pair[0] == pair[1],
-                "conflicting immutable object in metadata batch"
-            );
-        }
-        objects.dedup_by(|a, b| a.id == b.id);
-        let mut owners = std::collections::BTreeMap::new();
-        for object in &objects {
-            ensure!(object.id.len() == 32, "object ID must be 32 bytes");
-            ensure!(matches!(object.kind, 0 | 1), "invalid object kind");
-            i32::try_from(object.tags.len()).context("too many object tags")?;
-            if let Some(previous) = owners.insert(
-                object.owner_address.as_slice(),
-                object.owner_public_key.as_slice(),
-            ) {
-                ensure!(
-                    previous == object.owner_public_key.as_slice(),
-                    "conflicting immutable owner in metadata batch"
-                );
-            }
-        }
+    async fn query_object_rows(
+        sql: &mut BatchSql<'_, '_>,
+        statement: &'static str,
+        objects: &[&ObjectMetadata],
+    ) -> Result<Vec<Row>> {
         let ids: Vec<_> = objects.iter().map(|object| object.id.as_slice()).collect();
-        Self::lock_object_ids(transaction, &ids).await?;
-        let addresses: Vec<_> = owners.keys().copied().collect();
-        let public_keys: Vec<_> = owners.values().copied().collect();
-        transaction
-            .execute(
-                "INSERT INTO public.owners AS stored (address, public_key)
-                 SELECT * FROM unnest($1::bytea[], $2::bytea[]) AS incoming(address, public_key)
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM public.owners existing
-                     WHERE existing.address=incoming.address AND existing.public_key IS NOT NULL
-                 )
-                 ORDER BY address
-                 ON CONFLICT (address) DO UPDATE SET public_key = EXCLUDED.public_key
-                 WHERE stored.public_key IS NULL",
-                &[&addresses, &public_keys],
-            )
-            .await?;
-        let conflict = transaction
-            .query_opt(
-                "SELECT incoming.address
-                 FROM unnest($1::bytea[], $2::bytea[]) AS incoming(address, public_key)
-                 JOIN public.owners stored ON stored.address = incoming.address
-                 WHERE stored.public_key IS DISTINCT FROM incoming.public_key LIMIT 1",
-                &[&addresses, &public_keys],
-            )
-            .await?;
-        ensure!(conflict.is_none(), "conflicting immutable owner public key");
-
         let kinds: Vec<_> = objects.iter().map(|object| object.kind).collect();
         let signatures: Vec<_> = objects
             .iter()
@@ -3166,18 +3418,87 @@ impl BlockStore {
             &denominations,
             &data_roots,
         ];
+        sql.query(statement, parameters).await
+    }
+
+    async fn write_objects_with_keys(
+        sql: &mut BatchSql<'_, '_>,
+        objects: &[ObjectMetadata],
+        tags: &TagMappings,
+    ) -> Result<WrittenObjects> {
+        ensure!(
+            objects.len() <= MAX_BUNDLE_BATCH_SIZE,
+            "metadata batch exceeds {MAX_BUNDLE_BATCH_SIZE} objects"
+        );
+        if objects.is_empty() {
+            return Ok(WrittenObjects::new());
+        }
+        let (objects, completed, keys) = crate::profiling::measure(
+            crate::profiling::Stage::MetadataObjects,
+            async {
+        let mut objects: Vec<_> = objects.iter().collect();
+        objects.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        for pair in objects.windows(2) {
+            ensure!(
+                pair[0].id != pair[1].id || pair[0] == pair[1],
+                "conflicting immutable object in metadata batch"
+            );
+        }
+        objects.dedup_by(|a, b| a.id == b.id);
+        let mut owners = std::collections::BTreeMap::new();
+        for object in &objects {
+            ensure!(object.id.len() == 32, "object ID must be 32 bytes");
+            ensure!(matches!(object.kind, 0 | 1), "invalid object kind");
+            i32::try_from(object.tags.len()).context("too many object tags")?;
+            if let Some(previous) = owners.insert(
+                object.owner_address.as_slice(),
+                object.owner_public_key.as_slice(),
+            ) {
+                ensure!(
+                    previous == object.owner_public_key.as_slice(),
+                    "conflicting immutable owner in metadata batch"
+                );
+            }
+        }
+        let ids: Vec<_> = objects.iter().map(|object| object.id.as_slice()).collect();
+        sql.query(LOCK_OBJECT_IDS, &[&ids]).await?;
+        let addresses: Vec<_> = owners.keys().copied().collect();
+        let public_keys: Vec<_> = owners.values().copied().collect();
+        sql
+            .execute(
+                "INSERT INTO public.owners AS stored (address, public_key)
+                 SELECT * FROM unnest($1::bytea[], $2::bytea[]) AS incoming(address, public_key)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM public.owners existing
+                     WHERE existing.address=incoming.address AND existing.public_key IS NOT NULL
+                 )
+                 ORDER BY address
+                 ON CONFLICT (address) DO UPDATE SET public_key = EXCLUDED.public_key
+                 WHERE stored.public_key IS NULL",
+                &[&addresses, &public_keys],
+            )
+            .await?;
+        let conflict = sql
+            .query_opt(
+                "SELECT incoming.address
+                 FROM unnest($1::bytea[], $2::bytea[]) AS incoming(address, public_key)
+                 JOIN public.owners stored ON stored.address = incoming.address
+                 WHERE stored.public_key IS DISTINCT FROM incoming.public_key LIMIT 1",
+                &[&addresses, &public_keys],
+            )
+            .await?;
+        ensure!(conflict.is_none(), "conflicting immutable owner public key");
+
         const INPUT: &str = "unnest(
             $1::bytea[], $2::smallint[], $3::bytea[], $4::bytea[], $5::bytea[], $6::bytea[],
             $7::text[], $8::text[], $9::text[], $10::smallint[], $11::smallint[],
             $12::text[], $13::text[], $14::bigint[], $15::bytea[]
-        ) WITH ORDINALITY AS incoming(
+        ) AS incoming(
             id, kind, signature, anchor, owner_address, target, data_size,
             content_type, content_encoding, signature_type, format, quantity,
-            reward, denomination, data_root, ordinality
+            reward, denomination, data_root
         )";
-        let completed = transaction
-            .query(
-                &format!(
+        static WRITE: LazyLock<String> = LazyLock::new(|| format!(
                     "WITH completed AS (
                      UPDATE public.objects stored
                      SET signature=incoming.signature, anchor=incoming.anchor,
@@ -3190,7 +3511,7 @@ impl BlockStore {
                      FROM {INPUT}
                      WHERE public.object_id_prefix(stored.id)=public.object_id_prefix(incoming.id)
                        AND stored.id=incoming.id AND NOT stored.metadata_complete AND stored.kind=incoming.kind
-                     RETURNING stored.key
+                     RETURNING stored.key,stored.id
                      ), inserted AS (
                      INSERT INTO public.objects
                         (id, kind, signature, anchor, owner_address, target, data_size,
@@ -3207,20 +3528,11 @@ impl BlockStore {
                            AND existing.id=incoming.id
                      )
                      ORDER BY id
-                     RETURNING key
-                     ) SELECT key FROM completed UNION ALL SELECT key FROM inserted"
-                ),
-                parameters,
-            )
-            .await?;
-        let completed: Vec<i64> = completed
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<std::result::Result<_, _>>()?;
-        let matched = transaction
-            .query(
-                &format!(
-                    "SELECT stored.key FROM {INPUT}
+                     RETURNING key,id
+                     ) SELECT key,id,false FROM completed UNION ALL SELECT key,id,true FROM inserted"
+        ));
+        static MATCH: LazyLock<String> = LazyLock::new(|| format!(
+                    "SELECT stored.key,stored.id FROM {INPUT}
                      JOIN public.objects stored ON public.object_id_prefix(stored.id)=public.object_id_prefix(incoming.id)
                        AND stored.id=incoming.id
                      WHERE stored.metadata_complete AND
@@ -3233,54 +3545,88 @@ impl BlockStore {
                              incoming.target, incoming.data_size::numeric, incoming.content_type,
                              incoming.content_encoding, incoming.signature_type, incoming.format,
                              incoming.quantity::numeric, incoming.reward::numeric,
-                             incoming.denomination, incoming.data_root)
-                     ORDER BY incoming.ordinality"
-                ),
-                parameters,
-            )
-            .await?;
-        ensure!(
-            matched.len() == objects.len(),
-            "conflicting immutable object metadata"
-        );
-        let keys: Vec<i64> = matched
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<std::result::Result<_, _>>()?;
+                             incoming.denomination, incoming.data_root)"
+        ));
+        let mut keys = WrittenObjects::new();
+        let mut completed = HashSet::new();
+        for row in Self::query_object_rows(sql, &WRITE, &objects).await? {
+            let key: i64 = row.try_get(0)?;
+            completed.insert(key);
+            if row.try_get::<_, bool>(2)? {
+                keys.insert(row.try_get(1)?, WrittenObject { key, is_new: true });
+            }
+        }
+        let existing: Vec<_> = objects.iter().copied().filter(|object| !keys.contains_key(&object.id)).collect();
+        if !existing.is_empty() {
+            let matched = Self::query_object_rows(sql, &MATCH, &existing).await?;
+            ensure!(matched.len() == existing.len(), "conflicting immutable object metadata");
+            for row in matched {
+                keys.insert(row.try_get(1)?, WrittenObject { key: row.try_get(0)?, is_new: false });
+            }
+        }
+        ensure!(keys.len() == objects.len(), "conflicting immutable object metadata");
                 Ok((objects, completed, keys))
             },
         )
         .await?;
 
-        let dictionary_keys = match dictionary_keys {
-            Some(keys) => keys,
-            None => Self::resolve_tags(transaction, &objects).await?,
-        };
+        let dictionary_keys = tags.each_ref().map(|map| {
+            map.iter()
+                .map(|(bytes, &key)| (bytes.as_slice(), key))
+                .collect::<BTreeMap<_, _>>()
+        });
         crate::profiling::measure(crate::profiling::Stage::TagWrite, async {
-            for (batch, object_keys) in objects.chunks(METADATA_BATCH_SIZE)
-                .zip(keys.chunks(METADATA_BATCH_SIZE))
-            {
+            let mut checked = [HashSet::new(), HashSet::new()];
+            for batch in objects.chunks(METADATA_BATCH_SIZE) {
+                let object_keys: Vec<_> = batch.iter().map(|object|
+                    keys.get(&object.id).map(|stored| stored.key).context("missing verified object key"))
+                    .collect::<Result<_>>()?;
+                let completed_keys: Vec<_> = object_keys.iter().copied().filter(|key| completed.contains(key)).collect();
                 let refs = batch.iter()
                     .map(|object| packed_tags::pack_refs(object, &dictionary_keys))
                     .collect::<Result<Vec<_>>>()?;
                 crate::profiling::measure(crate::profiling::Stage::TagInsert, async {
-                    transaction.execute(
+                    if !completed_keys.is_empty() && refs.iter().any(|bytes| !bytes.is_empty()) {
+                        sql.execute(
                         "INSERT INTO public.object_tags(object_key,refs)
                          SELECT * FROM unnest($1::bigint[],$2::bytea[]) incoming(object_key,refs)
                          WHERE object_key=ANY($3::bigint[]) AND octet_length(refs)>0
                          ON CONFLICT(object_key) DO NOTHING",
-                        &[&object_keys, &refs, &completed],
-                    ).await?;
+                        &[&object_keys, &refs, &completed_keys],
+                        ).await.context("writing packed object tags")?;
+                    }
                     Ok(())
                 }).await?;
                 crate::profiling::measure(crate::profiling::Stage::TagCompare, async {
-                    let conflict = transaction.query_opt(
-                        "SELECT incoming.object_key FROM unnest($1::bigint[],$2::bytea[]) incoming(object_key,refs)
+                    // The trigger checks key existence, not raw bytes at a reused key after a reset.
+                    // Check each distinct mapping once, under the fact transaction's object_tags lock.
+                    let mut raw = [Vec::new(), Vec::new()];
+                    let mut ids = [Vec::new(), Vec::new()];
+                    for (name, value) in batch.iter().flat_map(|object| &object.tags) {
+                        for (index, bytes) in [name.as_slice(), value.as_slice()].into_iter().enumerate() {
+                            if checked[index].insert(bytes) {
+                                raw[index].push(bytes);
+                                ids[index].push(dictionary_keys[index][bytes]);
+                            }
+                        }
+                    }
+                    let conflict = sql.query_opt(
+                        "SELECT false FROM unnest($1::bigint[],$2::bytea[]) incoming(object_key,refs)
                          LEFT JOIN public.object_tags stored USING(object_key)
-                         WHERE incoming.refs IS DISTINCT FROM coalesce(stored.refs,''::bytea) LIMIT 1",
-                        &[&object_keys, &refs],
+                         WHERE incoming.refs IS DISTINCT FROM coalesce(stored.refs,''::bytea)
+                         UNION ALL
+                         SELECT true FROM unnest($3::bigint[],$4::bytea[]) k(key,value)
+                         LEFT JOIN public.tag_names n USING(key) WHERE n.value IS DISTINCT FROM k.value
+                         UNION ALL
+                         SELECT true FROM unnest($5::bigint[],$6::bytea[]) k(key,value)
+                         LEFT JOIN public.tag_values v USING(key) WHERE v.value IS DISTINCT FROM k.value
+                         LIMIT 1",
+                        &[&object_keys, &refs, &ids[0], &raw[0], &ids[1], &raw[1]],
                     ).await?;
-                    ensure!(conflict.is_none(), "conflicting immutable ordered tags");
+                    if let Some(row) = conflict {
+                        return Err(TagMismatch(if row.try_get(0)? { "conflicting tag dictionary mapping" }
+                            else { "conflicting immutable ordered tags" }).into());
+                    }
                     Ok(())
                 }).await?;
             }
@@ -3289,178 +3635,213 @@ impl BlockStore {
         Ok(keys)
     }
 
-    async fn resolve_tags<'a>(
-        transaction: &Transaction<'_>,
-        objects: &[&'a ObjectMetadata],
-    ) -> Result<[std::collections::BTreeMap<&'a [u8], i64>; 2]> {
-        let (dictionaries, mut dictionary_keys, mut lock_keys) = crate::profiling::measure(
-            crate::profiling::Stage::DictionaryLookup,
-            async {
-        let mut dictionaries =
-            [("tag_names", false), ("tag_values", true)].map(|(table, values)| {
-                let bytes: std::collections::BTreeSet<_> = objects
-                    .iter()
-                    .flat_map(|object| {
-                        object.tags.iter().map(|(name, value)| {
-                            if values {
-                                value.as_slice()
-                            } else {
-                                name.as_slice()
-                            }
-                        })
-                    })
-                    .collect();
-                let entries: Vec<_> = bytes
-                    .into_iter()
-                    .map(|value| {
-                        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(value).into();
-                        (value, digest)
-                    })
-                    .collect();
-                (table, entries)
-            });
-        let mut dictionary_keys = [
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::new(),
-        ];
-        let mut lock_keys = Vec::new();
-        for ((table, entries), keys) in dictionaries.iter_mut().zip(&mut dictionary_keys) {
-            let lookup = if *table == "tag_values" {
-                "SELECT key,ordinality,lock_key FROM public.lookup_tag_values($1,$2)"
-            } else {
-                "WITH candidates AS MATERIALIZED (
-                     SELECT key,sha256(value) AS digest,value FROM public.tag_names
-                     WHERE sha256(value)=ANY($1::bytea[])
-                 )
-                 SELECT stored.key,incoming.ordinality,
-                        CASE WHEN stored.key IS NULL
-                             THEN hashtextextended(encode(incoming.digest,'hex'),0) END
-                 FROM unnest($1::bytea[],$2::bytea[]) WITH ORDINALITY AS incoming(digest,value,ordinality)
-                 LEFT JOIN candidates stored
-                   ON stored.digest=incoming.digest AND stored.value=incoming.value"
-            };
-            for entries in entries.chunks(ROW_BATCH_SIZE) {
-                let digests: Vec<_> = entries
-                    .iter()
-                    .map(|(_, digest)| digest.as_slice())
-                    .collect();
-                let values: Vec<_> = entries.iter().map(|(value, _)| *value).collect();
-                for row in transaction
-                    .query(
-                        lookup,
-                        &[&digests, &values],
-                    )
-                    .await?
-                {
-                    let index = usize::try_from(row.try_get::<_, i64>(1)? - 1)?;
-                    let (value, _) = entries
-                        .get(index)
-                        .context("invalid tag dictionary ordinal")?;
-                    if let Some(key) = row.try_get::<_, Option<i64>>(0)? {
-                        keys.insert(*value, key);
+    fn tag_inputs<'a>(
+        objects: &'a [ObjectMetadata],
+        cache: Option<&TagDictionaryCache>,
+        generation: u64,
+        keys: &mut TagMappings,
+    ) -> [Vec<TagEntry<'a>>; 2] {
+        Dictionary::BOTH.map(|dictionary| {
+            let distinct: BTreeSet<_> = objects
+                .iter()
+                .flat_map(|object| &object.tags)
+                .map(|(name, value)| match dictionary {
+                    Dictionary::Name => name.as_slice(),
+                    Dictionary::Value => value.as_slice(),
+                })
+                .collect();
+            distinct
+                .into_iter()
+                .filter_map(|bytes| {
+                    if let Some(key) =
+                        cache.and_then(|cache| cache.get(generation, dictionary, bytes))
+                    {
+                        keys[dictionary as usize].insert(bytes.to_vec(), key);
+                        None
                     } else {
-                        lock_keys.push(row.try_get::<_, i64>(2)?);
+                        Some(TagEntry {
+                            dictionary,
+                            bytes,
+                            digest: <sha2::Sha256 as sha2::Digest>::digest(bytes).into(),
+                        })
                     }
+                })
+                .collect()
+        })
+    }
+
+    async fn lookup_dictionary<'a>(
+        sql: &mut BatchSql<'_, '_>,
+        dictionary: Dictionary,
+        entries: &[TagEntry<'a>],
+        found: &mut TagMappings,
+        missing: &mut PendingTags<'a>,
+    ) -> Result<()> {
+        let lookup = match dictionary {
+            Dictionary::Value => "SELECT key,ordinality,lock_key FROM public.lookup_tag_values($1,$2)",
+            Dictionary::Name => "WITH candidates AS MATERIALIZED (
+                    SELECT key,sha256(value) AS digest,value FROM public.tag_names
+                    WHERE sha256(value)=ANY($1::bytea[])
+                )
+                SELECT stored.key,incoming.ordinality,
+                       CASE WHEN stored.key IS NULL
+                            THEN hashtextextended(encode(incoming.digest,'hex'),0) END
+                FROM unnest($1::bytea[],$2::bytea[]) WITH ORDINALITY AS incoming(digest,value,ordinality)
+                LEFT JOIN candidates stored ON stored.digest=incoming.digest AND stored.value=incoming.value",
+        };
+        for batch in entries.chunks(ROW_BATCH_SIZE) {
+            let digests: Vec<_> = batch.iter().map(|entry| entry.digest.as_slice()).collect();
+            let values: Vec<_> = batch.iter().map(|entry| entry.bytes).collect();
+            let rows = sql.query(lookup, &[&digests, &values]).await?;
+            ensure!(
+                rows.len() == batch.len(),
+                "tag dictionary lookup is incomplete"
+            );
+            for row in rows {
+                let index = usize::try_from(row.try_get::<_, i64>(1)? - 1)?;
+                let entry = batch.get(index).context("invalid tag dictionary ordinal")?;
+                if let Some(key) = row.try_get::<_, Option<i64>>(0)? {
+                    found[dictionary as usize].insert(entry.bytes.to_vec(), key);
+                } else {
+                    missing.entry(row.try_get(2)?).or_default().push(*entry);
                 }
             }
-            entries.retain(|(value, _)| !keys.contains_key(value));
         }
-                Ok((dictionaries, dictionary_keys, lock_keys))
-            },
-        )
-        .await?;
+        Ok(())
+    }
+
+    async fn resolve_tags(
+        sql: &mut BatchSql<'_, '_>,
+        missing: &[(i64, Vec<TagEntry<'_>>)],
+        found: &mut TagMappings,
+    ) -> Result<()> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            missing.len() <= TAG_LOCK_LIMIT,
+            "tag dictionary lock batch exceeds bound"
+        );
         crate::profiling::measure(crate::profiling::Stage::DictionaryLocks, async {
-            lock_keys.sort_unstable();
-            lock_keys.dedup();
-            // Acquire the complete cross-dictionary lock set for missing entries before any INSERT.
-            // A new read-committed statement then sees entries committed while locks were awaited.
-            for locks in lock_keys.chunks(ROW_BATCH_SIZE) {
-                transaction
-                    .query(
-                        "SELECT pg_advisory_xact_lock(lock_key)
-                     FROM (SELECT lock_key FROM unnest($1::bigint[]) AS locks(lock_key)
-                           ORDER BY lock_key) ordered",
-                        &[&locks],
-                    )
-                    .await?;
-            }
+            let locks: Vec<_> = missing.iter().map(|(key, _)| *key).collect();
+            sql.query(
+                "SELECT pg_advisory_xact_lock(lock_key)
+                FROM (SELECT lock_key FROM unnest($1::bigint[]) AS locks(lock_key)
+                      ORDER BY lock_key) ordered",
+                &[&locks],
+            )
+            .await?;
             Ok(())
         })
         .await?;
         crate::profiling::measure(crate::profiling::Stage::DictionaryWrite, async {
-        for ((table, entries), keys) in dictionaries.iter().zip(&mut dictionary_keys) {
-            let digest_match = if *table == "tag_values" {
-                "public.object_id_prefix(sha256(stored.value))=public.object_id_prefix(incoming.digest)"
-            } else {
-                "sha256(stored.value)=incoming.digest"
-            };
-            let insert = format!(
-                "INSERT INTO public.{table} (value)
-                 SELECT value
-                 FROM unnest($1::bytea[], $2::bytea[]) AS incoming(digest, value)
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM public.{table} stored
-                     WHERE {digest_match} AND stored.value = incoming.value
-                 )"
-            );
-            let lookup = if *table == "tag_values" {
-                "SELECT key,ordinality FROM public.lookup_tag_values($1,$2) WHERE key IS NOT NULL"
-            } else {
-                "WITH candidates AS MATERIALIZED (
-                     SELECT key,sha256(value) AS digest,value FROM public.tag_names
-                     WHERE sha256(value)=ANY($1::bytea[])
-                 )
-                 SELECT stored.key,incoming.ordinality
-                 FROM unnest($1::bytea[],$2::bytea[]) WITH ORDINALITY AS incoming(digest,value,ordinality)
-                 JOIN candidates stored
-                   ON stored.digest=incoming.digest AND stored.value=incoming.value"
-            };
-            for entries in entries.chunks(ROW_BATCH_SIZE) {
-                let digests: Vec<_> = entries
-                    .iter()
-                    .map(|(_, digest)| digest.as_slice())
-                    .collect();
-                let values: Vec<_> = entries.iter().map(|(value, _)| *value).collect();
-                transaction.execute(&insert, &[&digests, &values]).await?;
-                let rows = transaction.query(lookup, &[&digests, &values]).await?;
-                ensure!(
-                    rows.len() == entries.len(),
-                    "tag dictionary lookup is incomplete"
-                );
-                for row in rows {
-                    let index = usize::try_from(row.try_get::<_, i64>(1)? - 1)?;
-                    let (value, _) = entries
-                        .get(index)
-                        .context("invalid tag dictionary ordinal")?;
-                    keys.insert(*value, row.try_get::<_, i64>(0)?);
+            for dictionary in Dictionary::BOTH {
+                let insert = match dictionary {
+                    Dictionary::Name => "INSERT INTO public.tag_names (value)
+                        SELECT value FROM unnest($1::bytea[], $2::bytea[]) incoming(digest,value)
+                        WHERE NOT EXISTS (SELECT 1 FROM public.tag_names stored
+                            WHERE sha256(stored.value)=incoming.digest AND stored.value=incoming.value)
+                        RETURNING key,value",
+                    Dictionary::Value => "INSERT INTO public.tag_values (value)
+                        SELECT value FROM unnest($1::bytea[], $2::bytea[]) incoming(digest,value)
+                        WHERE NOT EXISTS (SELECT 1 FROM public.tag_values stored
+                            WHERE public.object_id_prefix(sha256(stored.value))=public.object_id_prefix(incoming.digest)
+                              AND stored.value=incoming.value)
+                        RETURNING key,value",
+                };
+                let entries: Vec<_> = missing.iter().flat_map(|(_, entries)| entries.iter().copied())
+                    .filter(|entry| entry.dictionary == dictionary).collect();
+                for batch in entries.chunks(ROW_BATCH_SIZE) {
+                    let digests: Vec<_> = batch.iter().map(|entry| entry.digest.as_slice()).collect();
+                    let values: Vec<_> = batch.iter().map(|entry| entry.bytes).collect();
+                    for row in sql.query(insert, &[&digests, &values]).await? {
+                        found[dictionary as usize].insert(row.try_get(1)?, row.try_get(0)?);
+                    }
+                    let raced: Vec<_> = batch.iter().copied().filter(|entry|
+                        !found[dictionary as usize].contains_key(entry.bytes)).collect();
+                    if !raced.is_empty() {
+                        let mut absent = PendingTags::new();
+                        Self::lookup_dictionary(sql, dictionary, &raced, found, &mut absent).await?;
+                        ensure!(absent.is_empty(), "tag dictionary lookup is incomplete");
+                    }
                 }
             }
-        }
             Ok(())
-        })
-        .await?;
-        Ok(dictionary_keys)
+        }).await
     }
 
-    // Commit new dictionary entries before the batch transaction so their advisory locks are
-    // released in milliseconds. Unreferenced entries left by a failed batch are reused on retry.
-    async fn intern_tags<'a>(
+    pub(crate) async fn intern_tags_owned(
         &mut self,
-        objects: &'a [ObjectMetadata],
-    ) -> Result<[std::collections::BTreeMap<&'a [u8], i64>; 2]> {
-        if objects.is_empty() {
-            return Ok(Default::default());
+        objects: &[ObjectMetadata],
+    ) -> Result<ResolvedBatchTags> {
+        self.intern_tags(objects, true).await
+    }
+
+    async fn intern_tags(
+        &mut self,
+        objects: &[ObjectMetadata],
+        use_cache: bool,
+    ) -> Result<ResolvedBatchTags> {
+        ensure!(
+            objects.len() <= MAX_BUNDLE_BATCH_SIZE,
+            "metadata batch exceeds {MAX_BUNDLE_BATCH_SIZE} objects"
+        );
+        let mut resolved = ResolvedBatchTags {
+            keys: Default::default(),
+            source: Arc::downgrade(&self.tag_cache),
+            generation: self.tag_cache.generation(),
+            used_cache: false,
+        };
+        let inputs = Self::tag_inputs(
+            objects,
+            use_cache.then_some(self.tag_cache.as_ref()),
+            resolved.generation,
+            &mut resolved.keys,
+        );
+        resolved.used_cache = resolved.keys.iter().any(|map| !map.is_empty());
+        if inputs.iter().all(Vec::is_empty) {
+            return Ok(resolved);
         }
-        let transaction = self
+        let mut tx = self
             .client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let objects: Vec<_> = objects.iter().collect();
-        let dictionary_keys = Self::resolve_tags(&transaction, &objects).await?;
-        transaction.commit().await?;
-        Ok(dictionary_keys)
+        let mut found = TagMappings::default();
+        let pending = crate::profiling::measure(crate::profiling::Stage::DictionaryLookup, async {
+            let mut missing = PendingTags::new();
+            let mut sql = self.write_statements.on(&tx);
+            for (dictionary, entries) in Dictionary::BOTH.into_iter().zip(&inputs) {
+                Self::lookup_dictionary(&mut sql, dictionary, entries, &mut found, &mut missing)
+                    .await?;
+            }
+            Ok(missing)
+        })
+        .await?;
+        let mut pending = pending.into_iter().peekable();
+        loop {
+            let locks: Vec<_> = pending.by_ref().take(TAG_LOCK_LIMIT).collect();
+            Self::resolve_tags(&mut self.write_statements.on(&tx), &locks, &mut found).await?;
+            tx.commit().await?;
+            // Even DB hits belong to an MVCC snapshot. Never publish from an unfinished transaction.
+            for dictionary in Dictionary::BOTH {
+                for (bytes, key) in std::mem::take(&mut found[dictionary as usize]) {
+                    self.tag_cache
+                        .insert_committed(resolved.generation, dictionary, &bytes, key);
+                    resolved.keys[dictionary as usize].insert(bytes, key);
+                }
+            }
+            if pending.peek().is_none() {
+                return Ok(resolved);
+            }
+            tx = self
+                .client
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()
+                .await?;
+        }
     }
 
     pub async fn block_pair(&self, height: u64) -> Result<Option<(IndexBlock, IndexBlock)>> {
@@ -3701,6 +4082,566 @@ fn pair_from_row(row: &Row) -> Result<(IndexBlock, IndexBlock)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_tag_conflict_retries_only_cache_dependent_writes() {
+        let cache = Arc::new(TagDictionaryCache::new(1 << 20));
+        let mut tags = ResolvedBatchTags {
+            keys: TagMappings::default(),
+            source: Arc::downgrade(&cache),
+            generation: cache.generation(),
+            used_cache: true,
+        };
+        assert!(!tags.invalidate_on_error(&cache, &Err(anyhow::anyhow!("unrelated conflict"))));
+        let mismatch =
+            Err(anyhow::Error::new(TagMismatch("ordered tags differ")).context("writing metadata"));
+        assert!(tags.invalidate_on_error(&cache, &mismatch));
+        tags.used_cache = false;
+        assert!(!tags.invalidate_on_error(&cache, &mismatch));
+        assert_eq!(cache.stats().invalidations, 1);
+    }
+
+    async fn tag_test_store() -> Result<BlockStore> {
+        let mut store = BlockStore::connect(&std::env::var("DATABASE_URL")?).await?;
+        ensure!(
+            store
+                .client
+                .query_one("SELECT current_database()", &[])
+                .await?
+                .get::<_, String>(0)
+                == "ar_io_rust_test",
+            "requires the dedicated test database"
+        );
+        store.tag_cache = Arc::new(TagDictionaryCache::new(8 << 20));
+        Ok(store)
+    }
+
+    fn test_tag_object(run: i64, label: &[u8]) -> ObjectMetadata {
+        let id = crate::sha256(&[b"database-batch-test", &run.to_be_bytes(), label]).to_vec();
+        ObjectMetadata {
+            id,
+            kind: 1,
+            signature: vec![1],
+            anchor: Vec::new(),
+            owner_address: crate::sha256(&[b"database-batch-owner", &run.to_be_bytes()]).to_vec(),
+            owner_public_key: vec![2],
+            target: Vec::new(),
+            data_size: 16,
+            content_type: None,
+            content_encoding: None,
+            signature_type: 1,
+            format: None,
+            quantity: None,
+            reward: None,
+            denomination: None,
+            data_root: None,
+            tags: vec![(
+                b"database-batch-test".to_vec(),
+                [run.to_be_bytes().as_slice(), label].concat(),
+            )],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires schema 27 in ar_io_rust_test; leaves unreferenced test dictionary entries"]
+    async fn parallel_tag_interns_publish_only_committed_exact_mappings() -> Result<()> {
+        let mut first = tag_test_store().await?;
+        let mut second = first.reconnect().await?;
+        let mut independent = tag_test_store().await?;
+        assert!(Arc::ptr_eq(&first.tag_cache, &second.tag_cache));
+        assert!(!Arc::ptr_eq(&first.tag_cache, &independent.tag_cache));
+        let run: i64 = first
+            .client
+            .query_one("SELECT txid_current()", &[])
+            .await?
+            .get(0);
+        let mut left = test_tag_object(run, b"left");
+        let mut right = test_tag_object(run, b"right");
+        let shared = [run.to_be_bytes().as_slice(), b"shared\0tag"].concat();
+        let pair = (shared.clone(), shared.clone());
+        left.tags.extend([pair.clone(), pair.clone()]);
+        right.tags.insert(0, pair);
+        let (a, b) = tokio::try_join!(
+            first.intern_tags_owned(std::slice::from_ref(&left)),
+            second.intern_tags_owned(std::slice::from_ref(&right))
+        )?;
+        for (index, table) in ["tag_names", "tag_values"].into_iter().enumerate() {
+            assert_eq!(a.keys[index].get(&shared), b.keys[index].get(&shared));
+            let row = independent
+                .client
+                .query_one(
+                    &format!("SELECT key FROM public.{table} WHERE value=$1"),
+                    &[&shared],
+                )
+                .await?;
+            assert_eq!(a.keys[index][&shared], row.get::<_, i64>(0));
+        }
+        let before = first.tag_cache_stats();
+        let again = second
+            .intern_tags_owned(std::slice::from_ref(&left))
+            .await?;
+        assert!(again.used_cache);
+        assert_eq!(again.keys, a.keys);
+        assert_eq!(first.tag_cache_stats().hits - before.hits, 4);
+        let own = independent
+            .intern_tags_owned(std::slice::from_ref(&left))
+            .await?;
+        assert!(!own.used_cache);
+        assert_eq!(own.keys, a.keys);
+        let mut offline = first.reconnect().await?;
+        offline.driver.abort();
+        let _ = (&mut offline.driver).await;
+        assert!(offline.client.is_closed());
+        assert_eq!(
+            offline
+                .intern_tags_owned(std::slice::from_ref(&left))
+                .await?
+                .keys,
+            a.keys
+        );
+        left.tags.clear();
+        assert!(
+            offline
+                .intern_tags_owned(&[left])
+                .await?
+                .keys
+                .iter()
+                .all(BTreeMap::is_empty)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires schema 27 in ar_io_rust_test; reuses a fixed dictionary fixture"]
+    async fn tag_lock_budget_splits_across_both_dictionaries() -> Result<()> {
+        let mut store = tag_test_store().await?;
+        let mut object = test_tag_object(0, b"split");
+        object.tags = (0..TAG_LOCK_LIMIT / 2 + 8)
+            .map(|n| {
+                (
+                    format!("ar-io-tag-lock-limit:name:{n}").into_bytes(),
+                    format!("ar-io-tag-lock-limit:value:{n}").into_bytes(),
+                )
+            })
+            .collect();
+        let tags = store.intern_tags_owned(&[object]).await?;
+        let [names, values] = tags
+            .keys
+            .each_ref()
+            .map(|map| map.values().copied().collect::<Vec<_>>());
+        let counts: Vec<i64> = store
+            .client
+            .query(
+                "SELECT count(*) FROM (
+                SELECT xmin FROM public.tag_names WHERE key=ANY($1)
+                UNION ALL SELECT xmin FROM public.tag_values WHERE key=ANY($2)
+            ) written GROUP BY xmin::text",
+                &[&names, &values],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(counts.len() >= 2);
+        assert!(counts.iter().all(|&n| n <= TAG_LOCK_LIMIT as i64));
+        assert_eq!(
+            counts.iter().sum::<i64>(),
+            (names.len() + values.len()) as i64
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ar_io_rust_test; uses only connection-local intervals"]
+    async fn incremental_neighbors_match_the_full_window_for_new_siblings() -> Result<()> {
+        let store = tag_test_store().await?;
+        store.client.batch_execute("CREATE TEMP TABLE intervals (
+              root_key bigint, key bigint, parent_path numeric[], item_offset bigint, item_size bigint);
+            CREATE INDEX ON intervals (root_key,parent_path,item_offset)").await?;
+        let incremental = BUNDLE_OVERLAP.replace("public.item_locations", "pg_temp.intervals");
+        let full = "SELECT key FROM (SELECT key,item_offset,lag(item_offset+item_size)
+                       OVER (PARTITION BY parent_path ORDER BY item_offset,key) AS previous_end
+                     FROM pg_temp.intervals WHERE root_key=$1) siblings
+                    WHERE item_offset<previous_end LIMIT 1";
+        let nested = Some("{20}");
+        // Each case starts with two valid, nonempty siblings in each partition.
+        let cases = [
+            (vec![(None, 40, 5), (None, 30, 10), (nested, 30, 15)], false),
+            (vec![(None, 19, 2)], true),
+            (vec![(None, 25, 1)], true),
+            (vec![(nested, 19, 2)], true),
+            (vec![(nested, 25, 1)], true),
+            (vec![(nested, 44, 3), (nested, 40, 5)], true),
+            (vec![(None, 41, 2), (None, 40, 2)], true),
+            (vec![(None, 45, 0), (None, 45, 3)], false),
+            (vec![(nested, 45, 3), (nested, 45, 0)], true),
+            (vec![(None, 30, 0), (nested, 44, 5), (None, 44, 5)], false),
+        ];
+        for (case, (rows, expected)) in cases.into_iter().enumerate() {
+            let root = case as i64 + 1;
+            store
+                .client
+                .execute(
+                    "INSERT INTO pg_temp.intervals VALUES
+                ($1,1,NULL,60,10),($1,2,NULL,20,10),($1,3,'{20}',60,10),($1,4,'{20}',20,10)",
+                    &[&root],
+                )
+                .await?;
+            let mut inserted = Vec::new();
+            for (i, (parent, start, size)) in rows.into_iter().enumerate() {
+                let key = i as i64 + 5;
+                inserted.push(key);
+                store
+                    .client
+                    .execute(
+                        "INSERT INTO pg_temp.intervals VALUES($1,$2,$3::text::numeric[],$4,$5)",
+                        &[&root, &key, &parent, &i64::from(start), &i64::from(size)],
+                    )
+                    .await?;
+            }
+            assert_eq!(
+                store.client.query_opt(full, &[&root]).await?.is_some(),
+                expected,
+                "window case {case}"
+            );
+            assert_eq!(
+                store
+                    .client
+                    .query_opt(&incremental, &[&root, &inserted])
+                    .await?
+                    .is_some(),
+                expected,
+                "incremental case {case}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a canonical block in ar_io_rust_test; run serially; preserves fixture on failure"]
+    async fn bundle_batches_recover_stale_tags_and_preserve_earliest_placement_and_totals()
+    -> Result<()> {
+        fn occurrence(object: &ObjectMetadata, root: &[u8], offset: u128) -> BundleLocation {
+            BundleLocation {
+                id: object.id.clone(),
+                parent_id: root.to_vec(),
+                path: vec![offset],
+                item_offset: offset,
+                item_size: object.data_size + 4,
+                data_offset: 4,
+                json: false,
+            }
+        }
+        async fn totals(store: &BlockStore, height: i64) -> Result<Vec<i64>> {
+            Ok(store
+                .client
+                .query_one(
+                    "SELECT ARRAY[coalesce(sum(roots),0)::bigint,coalesce(sum(bytes),0)::bigint,
+                coalesce(sum(completed),0)::bigint,coalesce(sum(completed_bytes),0)::bigint]
+                FROM public.bundle_totals WHERE height=$1",
+                    &[&height],
+                )
+                .await?
+                .try_get(0)?)
+        }
+        async fn progress(store: &BlockStore, root: i64) -> Result<(bool, String)> {
+            let row = store
+                .client
+                .query_one(
+                    "SELECT complete,xmin::text FROM public.bundle_progress WHERE root_key=$1",
+                    &[&root],
+                )
+                .await?;
+            Ok((row.try_get(0)?, row.try_get(1)?))
+        }
+        async fn placed(
+            store: &BlockStore,
+            object: &ObjectMetadata,
+            root: i64,
+            position: i32,
+            path: &str,
+        ) -> Result<()> {
+            let row = store.client.query_one("SELECT l.root_key,p.position,l.path::text
+                FROM public.canonical_placements p JOIN public.item_locations l ON l.key=p.location_key
+                WHERE p.id=$1 AND p.kind=1", &[&object.id]).await?;
+            assert_eq!(
+                (
+                    row.get::<_, i64>(0),
+                    row.get::<_, i32>(1),
+                    row.get::<_, &str>(2)
+                ),
+                (root, position, path)
+            );
+            Ok(())
+        }
+        async fn check_tags(store: &BlockStore, object: &ObjectMetadata) -> Result<()> {
+            let rows = store.client.query("SELECT n.value,v.value FROM public.objects o
+                CROSS JOIN LATERAL public.read_object_tags(o.key) t
+                JOIN public.tag_names n ON n.key=t.name_key JOIN public.tag_values v ON v.key=t.value_key
+                WHERE public.object_id_prefix(o.id)=public.object_id_prefix($1) AND o.id=$1 ORDER BY t.ordinal",
+                &[&object.id]).await?;
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.get::<_, Vec<u8>>(0), row.get::<_, Vec<u8>>(1)))
+                    .collect::<Vec<_>>(),
+                object.tags
+            );
+            Ok(())
+        }
+
+        let mut store = tag_test_store().await?;
+        let actor = store.reconnect().await?;
+        let block = store.client.query_one("SELECT c.height,b.hash,txid_current(),
+                (SELECT coalesce(max(position),-1) FROM public.block_transactions WHERE block_hash=b.hash)
+            FROM public.block_index_state s JOIN public.canonical_blocks c
+              ON c.height>s.start_height AND c.height<=s.imported_through
+            JOIN public.blocks b ON b.hash=c.block_hash AND b.timestamp IS NOT NULL
+            WHERE s.singleton ORDER BY c.height LIMIT 1", &[]).await?;
+        let height: i64 = block.try_get(0)?;
+        let hash: Vec<u8> = block.try_get(1)?;
+        let run: i64 = block.try_get(2)?;
+        let first_position = block
+            .try_get::<_, i32>(3)?
+            .checked_add(1)
+            .context("fixture position overflow")?;
+        let baseline = totals(&store, height).await?;
+        let mut a = test_tag_object(run, b"deleted");
+        a.tags.push(a.tags[0].clone());
+        let b = test_tag_object(run, b"reused");
+        let roots = [b"early".as_slice(), b"late", b"empty"].map(|label| {
+            let mut root = test_tag_object(run, label);
+            root.kind = 0;
+            root.data_size = 4096;
+            root.format = Some(2);
+            root.tags = vec![
+                (b"Bundle-Format".to_vec(), b"binary".to_vec()),
+                (b"Bundle-Version".to_vec(), b"2.0.0".to_vec()),
+            ];
+            root
+        });
+        let setup = store.client.transaction().await?;
+        let fixture_ids: Vec<_> = roots
+            .iter()
+            .chain([&a, &b])
+            .map(|obj| obj.id.as_slice())
+            .collect();
+        let count: i64 = setup
+            .query_one(
+                "SELECT count(*) FROM public.objects WHERE id=ANY($1::bytea[])",
+                &[&fixture_ids],
+            )
+            .await?
+            .get(0);
+        assert_eq!(count, 0);
+        assert!(
+            setup
+                .query_opt(
+                    "SELECT 1 FROM public.owners WHERE address=$1",
+                    &[&a.owner_address]
+                )
+                .await?
+                .is_none()
+        );
+        let mut root_keys = Vec::new();
+        for (i, root) in roots.iter().enumerate() {
+            let position = first_position
+                .checked_add(i as i32)
+                .context("fixture position overflow")?;
+            let key = BlockStore::write_objects(&setup, std::slice::from_ref(root)).await?[0];
+            setup.execute("INSERT INTO public.block_transactions(block_hash,position,object_key) VALUES ($1,$2,$3)",
+                &[&hash, &position, &key]).await?;
+            setup.execute("INSERT INTO public.canonical_placements(object_key,block_height,position,kind,id)
+                VALUES ($1,$2,$3,0,$4)", &[&key, &height, &position, &root.id]).await?;
+            root_keys.push(key);
+        }
+        setup.commit().await?;
+        let early = roots[0].id.as_slice();
+        let late = roots[1].id.as_slice();
+
+        // The old numeric key is now absent. validate_tag_refs must abort the first fact transaction.
+        let old = store
+            .intern_tags_owned(std::slice::from_ref(&a))
+            .await?
+            .keys[1][&a.tags[0].1];
+        assert_eq!(
+            actor
+                .client
+                .execute(
+                    "DELETE FROM public.tag_values WHERE key=$1 AND value=$2",
+                    &[&old, &a.tags[0].1]
+                )
+                .await?,
+            1
+        );
+        store
+            .commit_bundle_batch(
+                late,
+                std::slice::from_ref(&a),
+                &[occurrence(&a, late, 512), occurrence(&a, late, 160)],
+                false,
+            )
+            .await?;
+        assert_eq!(store.tag_cache_stats().invalidations, 1);
+        check_tags(&store, &a).await?;
+        placed(&store, &a, root_keys[1], first_position + 1, "{160}").await?;
+        let first_progress = progress(&store, root_keys[1]).await?;
+        assert!(!first_progress.0);
+
+        // This time the numeric key still exists but its bytes changed while a lookahead batch waited.
+        let both = [a.clone(), b.clone()];
+        let lookahead = store.intern_tags_owned(&both).await?;
+        let old = lookahead.keys[1][&b.tags[0].1];
+        let wrong = [b.tags[0].1.as_slice(), b"wrong"].concat();
+        assert_eq!(
+            actor
+                .client
+                .execute(
+                    "UPDATE public.tag_values SET value=$2 WHERE key=$1 AND value=$3",
+                    &[&old, &wrong, &b.tags[0].1]
+                )
+                .await?,
+            1
+        );
+        store
+            .commit_bundle_batch_with_tags(
+                late,
+                &both,
+                &[occurrence(&a, late, 512), occurrence(&b, late, 180)],
+                false,
+                Some(lookahead),
+            )
+            .await?;
+        assert_eq!(store.tag_cache_stats().invalidations, 2);
+        check_tags(&store, &b).await?;
+        assert_eq!(progress(&store, root_keys[1]).await?, first_progress);
+        placed(&store, &b, root_keys[1], first_position + 1, "{180}").await?;
+
+        store
+            .commit_bundle_batch(
+                early,
+                std::slice::from_ref(&a),
+                &[occurrence(&a, early, 256)],
+                true,
+            )
+            .await?;
+        placed(&store, &a, root_keys[0], first_position, "{256}").await?;
+        store
+            .commit_bundle_batch(
+                late,
+                std::slice::from_ref(&a),
+                &[occurrence(&a, late, 96)],
+                false,
+            )
+            .await?;
+        placed(&store, &a, root_keys[0], first_position, "{256}").await?;
+        assert_eq!(progress(&store, root_keys[1]).await?, first_progress);
+        assert_eq!(
+            totals(&store, height).await?,
+            [
+                baseline[0] + 3,
+                baseline[1] + 3 * 4096,
+                baseline[2] + 1,
+                baseline[3] + 4096
+            ]
+        );
+
+        store.commit_bundle_batch(late, &[], &[], true).await?;
+        let finished = progress(&store, root_keys[1]).await?;
+        assert!(finished.0 && finished.1 != first_progress.1);
+        store.commit_bundle_batch(late, &[], &[], true).await?;
+        assert_eq!(progress(&store, root_keys[1]).await?, finished);
+        store
+            .commit_bundle_batch(&roots[2].id, &[], &[], true)
+            .await?;
+        assert!(progress(&store, root_keys[2]).await?.0);
+        assert_eq!(
+            totals(&store, height).await?,
+            [
+                baseline[0] + 3,
+                baseline[1] + 3 * 4096,
+                baseline[2] + 3,
+                baseline[3] + 3 * 4096
+            ]
+        );
+        let rejected = store
+            .commit_bundle_batch(
+                late,
+                std::slice::from_ref(&a),
+                &[occurrence(&a, late, 768)],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "completed bundle cannot acquire new occurrences"
+        );
+        assert!(
+            actor
+                .client
+                .query_opt(
+                    "SELECT 1 FROM public.item_locations WHERE root_key=$1 AND path='{768}'",
+                    &[&root_keys[1]]
+                )
+                .await?
+                .is_none()
+        );
+
+        // All checks passed. Remove only the rows identified as absent before fixture setup.
+        let cleanup = store.client.transaction().await?;
+        let keys: Vec<i64> = cleanup
+            .query(
+                "SELECT key FROM public.objects WHERE id=ANY($1::bytea[])",
+                &[&fixture_ids],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(keys.len(), fixture_ids.len());
+        cleanup
+            .execute(
+                "DELETE FROM public.bundle_progress WHERE root_key=ANY($1)",
+                &[&root_keys],
+            )
+            .await?;
+        cleanup
+            .execute(
+                "DELETE FROM public.canonical_placements WHERE object_key=ANY($1)",
+                &[&keys],
+            )
+            .await?;
+        cleanup
+            .execute(
+                "DELETE FROM public.item_locations WHERE root_key=ANY($1)",
+                &[&root_keys],
+            )
+            .await?;
+        cleanup
+            .execute(
+                "DELETE FROM public.block_transactions WHERE block_hash=$1 AND object_key=ANY($2)",
+                &[&hash, &root_keys],
+            )
+            .await?;
+        cleanup
+            .execute(
+                "DELETE FROM public.object_tags WHERE object_key=ANY($1)",
+                &[&keys],
+            )
+            .await?;
+        cleanup
+            .execute("DELETE FROM public.objects WHERE key=ANY($1)", &[&keys])
+            .await?;
+        cleanup
+            .execute(
+                "DELETE FROM public.owners WHERE address=$1",
+                &[&a.owner_address],
+            )
+            .await?;
+        cleanup.commit().await?;
+        assert_eq!(totals(&store, height).await?, baseline);
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires prepared ar_io_rust_test; run serially, changes index readiness"]
@@ -4972,13 +5913,25 @@ mod tests {
                 (3,13,11,10,'{96,96}',96,100,1), (4,21,20,20,'{96}',96,100,1);"
         ).await?;
         let overlap = BUNDLE_OVERLAP.replace("public.item_locations", "pg_temp.geometry");
-        assert!(store.client.query_opt(&overlap, &[&10i64]).await?.is_none());
+        assert!(
+            store
+                .client
+                .query_opt(&overlap, &[&10i64, &vec![1i64, 2, 3]])
+                .await?
+                .is_none()
+        );
         for (start, size) in [(97, 1), (195, 2)] {
             store.client.batch_execute(&format!(
                 "INSERT INTO geometry (key,object_key,parent_key,root_key,path,item_offset,item_size,data_offset)
                  OVERRIDING SYSTEM VALUE VALUES (5,99,10,10,'{{{start}}}',{start},{size},1)"
             )).await?;
-            assert!(store.client.query_opt(&overlap, &[&10i64]).await?.is_some());
+            assert!(
+                store
+                    .client
+                    .query_opt(&overlap, &[&10i64, &vec![5i64]])
+                    .await?
+                    .is_some()
+            );
             store
                 .client
                 .batch_execute("DELETE FROM geometry WHERE key=5")
