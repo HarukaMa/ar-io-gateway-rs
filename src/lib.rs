@@ -9,6 +9,7 @@ pub mod index_filter;
 mod index_publication;
 pub mod indexer;
 mod json_bundle;
+pub mod observer;
 mod packing;
 mod peers;
 mod profiling;
