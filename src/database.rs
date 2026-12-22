@@ -1501,6 +1501,18 @@ impl BlockStore {
         })))
     }
 
+    // An empty query waits behind earlier commands on this connection. Its
+    // elapsed time also includes transport and scheduling, so it is an upper bound.
+    pub(crate) async fn profile_round_trip(&self) {
+        if crate::profiling::current().is_some_and(|p| p.is_http()) {
+            let _ = crate::profiling::measure(crate::profiling::Stage::DbRoundTrip, async {
+                self.client.simple_query("").await?;
+                Ok(())
+            })
+            .await;
+        }
+    }
+
     pub(crate) async fn cached_content(&self, id: &[u8; 32]) -> Result<Option<(String, Vec<u8>)>> {
         self.client
             .query_opt(

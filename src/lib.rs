@@ -18,6 +18,8 @@ mod shared;
 mod streaming;
 mod transactions;
 
+use profiling::{Stage, measure};
+
 tokio::task_local! {
     static HTTP_CACHE_LOOKUP: ();
 }
@@ -880,7 +882,10 @@ impl Gateway {
         };
         let result = async {
             let key = decode_fixed::<32>(id, "data ID")?;
-            let Some((metadata, block_hash)) = store.cached_content(&key).await? else {
+            store.profile_round_trip().await;
+            let Some((metadata, block_hash)) =
+                measure(Stage::Descriptor, store.cached_content(&key)).await?
+            else {
                 return Ok(None);
             };
             let entry: CachedContent =
@@ -901,12 +906,16 @@ impl Gateway {
                 let end = start
                     .checked_add(len as u128)
                     .context("cached range end overflow")?;
-                cache_hit = store
-                    .cached_range_complete(&block_hash, geometry.first_offset, start, end)
-                    .await?;
+                cache_hit = measure(
+                    Stage::RangeCoverage,
+                    store.cached_range_complete(&block_hash, geometry.first_offset, start, end),
+                )
+                .await?;
                 Content::from_cached_stream(stream, self)?
             } else {
-                let Some(blob) = cache.load(entry.digest, entry.length).await? else {
+                let Some(blob) =
+                    measure(Stage::DiskRead, cache.load(entry.digest, entry.length)).await?
+                else {
                     return Ok(None);
                 };
                 cache.touch(entry.digest);
@@ -1138,7 +1147,11 @@ impl Gateway {
             .block_hash
             .context("verified content lacks a block hash")?;
         if let Some(store) = &self.block_store
-            && let Some(hash) = store.stable_canonical_hash(data.block_height).await?
+            && let Some(hash) = measure(
+                Stage::Anchor,
+                store.stable_canonical_hash(data.block_height),
+            )
+            .await?
         {
             data.stable_anchor = hash.as_slice() == expected;
             return Ok(data.stable_anchor);
@@ -1426,14 +1439,18 @@ impl Gateway {
                     let Some(_publication) = cache.publication_guard() else {
                         return Ok(None);
                     };
-                    while let Some(entry) = store.cached_chunk(offset, geometry).await? {
+                    while let Some(entry) =
+                        measure(Stage::ChunkLookup, store.cached_chunk(offset, geometry)).await?
+                    {
                         let candidate = async {
-                            let Some(bytes) = cache
-                                .load_chunk_bytes(
+                            let Some(bytes) = measure(
+                                Stage::DiskRead,
+                                cache.load_chunk_bytes(
                                     entry.hash,
                                     usize::try_from(entry.end - entry.start)?,
-                                )
-                                .await?
+                                ),
+                            )
+                            .await?
                             else {
                                 return Ok(None);
                             };
@@ -1443,9 +1460,12 @@ impl Gateway {
                                 tx_path: entry.tx_path.clone().into(),
                                 packing: packing::Packing::Unpacked,
                             };
-                            let proof = cpu_work(move || {
-                                verify_chunk_proof(chunk, offset, &geometry, None)
-                            })
+                            let proof = measure(
+                                Stage::ChunkProof,
+                                cpu_work(move || {
+                                    verify_chunk_proof(chunk, offset, &geometry, None)
+                                }),
+                            )
                             .await?;
                             ensure!(
                                 proof.first_offset.checked_add(proof.data.start)
@@ -8723,6 +8743,16 @@ mod cache_tests {
             requests.load(Ordering::SeqCst) == 2,
             "a fetch did not reach the chunk source"
         );
+        let profile = profiling::Profile::http("raw");
+        profiling::scope(
+            Some(profile.clone()),
+            gateway.load_content_cache(&URL_SAFE_NO_PAD.encode(hash)),
+        )
+        .await?;
+        profile.finish("complete");
+        let snapshot = profile.snapshot("test");
+        assert_eq!(snapshot["stages"]["db_round_trip"]["completed"], 1);
+        assert_eq!(snapshot["stages"]["descriptor"]["completed"], 1);
         Ok(())
     }
 

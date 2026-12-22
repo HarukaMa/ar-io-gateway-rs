@@ -41,8 +41,20 @@ pub(crate) enum Stage {
     MetadataCommit,
     TagInsert,
     TagCompare,
+    Policy,
+    NameResolution,
+    Retrieval,
+    DbRoundTrip,
+    Descriptor,
+    RangeCoverage,
+    Anchor,
+    ChunkLookup,
+    DiskRead,
+    ChunkProof,
+    OffsetHeaders,
+    ResponseBuild,
 }
-const STAGES: [&str; 27] = [
+const STAGES: [&str; 39] = [
     "chunk_global_admission",
     "chunk_origin_admission",
     "chunk_headers",
@@ -70,6 +82,18 @@ const STAGES: [&str; 27] = [
     "metadata_commit",
     "tag_insert",
     "tag_compare",
+    "policy",
+    "name_resolution",
+    "retrieval",
+    "db_round_trip",
+    "descriptor",
+    "range_coverage",
+    "anchor",
+    "chunk_lookup",
+    "disk_read",
+    "chunk_proof",
+    "offset_headers",
+    "response_build",
 ];
 
 #[derive(Default)]
@@ -164,6 +188,14 @@ impl Profile {
         Self::with_prefix("diagnostic".to_owned(), "diagnostic_profile", None)
     }
 
+    pub(crate) fn http(route: &str) -> Arc<Self> {
+        Self::with_prefix(route.to_owned(), "http_profile", None)
+    }
+
+    pub(crate) fn is_http(&self) -> bool {
+        self.log_prefix == "http_profile"
+    }
+
     fn with_prefix(
         root: String,
         log_prefix: &'static str,
@@ -251,14 +283,25 @@ impl Profile {
         let stages: serde_json::Map<String, Value> = STAGES
             .iter()
             .zip(&state.counters)
+            .take(if self.is_http() { STAGES.len() } else { Stage::Policy as usize })
+            .filter(|(_, c)| !self.is_http() || c.started > 0)
             .map(|(name, counter)| ((*name).to_owned(), counter))
-            .chain(state.origins.iter().map(|(origin, counter)| (format!("origin:{origin}"), counter)))
+            .chain(state.origins.iter().filter(|_| !self.is_http()).map(|(origin, counter)| (format!("origin:{origin}"), counter)))
             .map(|(name, c)| (name, json!({
                 "elapsed_us": c.elapsed.as_micros() as u64,
                 "started": c.started, "completed": c.completed, "failed": c.failed,
                 "cancelled": c.cancelled, "active": c.active, "peak_active": c.peak_active, "bytes": c.bytes
             })))
             .collect();
+        if self.is_http() {
+            return json!({
+                "attempt": self.attempt, "root": self.root, "outcome": state.outcome,
+                "elapsed_us": state.phases.iter().sum::<Duration>().as_micros() as u64,
+                "headers_us": state.phases[1].as_micros() as u64,
+                "body_us": state.phases[2].as_micros() as u64,
+                "stages": stages,
+            });
+        }
         json!({"attempt": self.attempt, "root": self.root, "event": event,
             "started_at_us": self.started_at_us,
             "at_us": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64,
@@ -273,7 +316,12 @@ impl Profile {
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        self.finish("cancelled");
+        // HTTP clients may stop polling after Content-Length bytes, before EOF.
+        self.finish(if self.is_http() {
+            "released"
+        } else {
+            "cancelled"
+        });
         eprintln!("{} {}", self.log_prefix, self.snapshot("finished"));
     }
 }

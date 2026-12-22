@@ -46,7 +46,9 @@ use tokio_util::io::ReaderStream;
 use super::{
     Config, Gateway, VerifiedChunk, VerifiedData,
     content::{Content, ContentReader},
-    decode_fixed, take,
+    decode_fixed,
+    profiling::{self, Profile, Stage, measure},
+    take,
 };
 
 const ARNS_CONFIG_DISCRIMINATOR: [u8; 8] = [117, 20, 158, 16, 49, 85, 82, 24];
@@ -597,6 +599,12 @@ struct AntRecord {
 }
 
 pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
+    let profile_limit = std::env::var("AR_IO_HTTP_PROFILE_LIMIT")
+        .unwrap_or_else(|_| "0".into())
+        .parse::<usize>()
+        .context("invalid AR_IO_HTTP_PROFILE_LIMIT")?;
+    ensure!(profile_limit <= 256, "AR_IO_HTTP_PROFILE_LIMIT exceeds 256");
+    let profiles = Arc::new(Semaphore::new(profile_limit));
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .context("failed to bind HTTP listener")?;
@@ -697,15 +705,44 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
         .route("/{*path}", get(serve_path))
         .layer(middleware::from_fn_with_state(state.clone(), sign_response))
         .layer(middleware::from_fn(cors_response))
-        .layer(middleware::from_fn(|request, next: Next| async move {
-            crate::HTTP_CACHE_LOOKUP.scope((), next.run(request)).await
-        }))
+        .layer(middleware::from_fn(
+            move |request: Request<Body>, next: Next| {
+                let profile = http_profile(&request, &profiles);
+                async move {
+                    let run = crate::HTTP_CACHE_LOOKUP.scope((), next.run(request));
+                    let Some(profile) = profile else {
+                        return run.await;
+                    };
+                    profile.phase(1);
+                    let response = profiling::scope(Some(profile.clone()), run).await;
+                    if response.status().is_success() {
+                        profile.phase(2);
+                    } else {
+                        profile.finish("non_success");
+                    }
+                    response
+                }
+            },
+        ))
         .with_state(state);
     let result = axum::serve(listener, app)
         .await
         .context("HTTP server failed");
     refresh_tasks.shutdown().await;
     result
+}
+
+fn http_profile(request: &Request<Body>, budget: &Semaphore) -> Option<Arc<Profile>> {
+    if request.method() != Method::GET || request.headers().get("x-ar-io-profile")? != "1" {
+        return None;
+    }
+    let route = match request.uri().path() {
+        "/" => "root",
+        path if path.starts_with("/raw/") => "raw",
+        _ => return None,
+    };
+    budget.try_acquire().ok()?.forget();
+    Some(Profile::http(route))
 }
 
 async fn cors_response(request: Request<Body>, next: Next) -> Response {
@@ -2263,10 +2300,13 @@ async fn retrieve_detached(
 ) -> Result<(VerifiedData, RequestPermit), Response> {
     let gateway = state.gateway.clone();
     let key = id.to_owned();
-    let retrieval = tokio::spawn(crate::HTTP_CACHE_LOOKUP.scope((), async move {
-        let result = gateway.retrieve(&key).await;
-        (result, permit)
-    }));
+    let retrieval = tokio::spawn(profiling::scope(
+        profiling::current(),
+        crate::HTTP_CACHE_LOOKUP.scope((), async move {
+            let result = measure(Stage::Retrieval, gateway.retrieve(&key)).await;
+            (result, permit)
+        }),
+    ));
     match retrieval.await {
         Ok((Ok(verified), permit)) => Ok((verified, permit)),
         Ok((Err(error), _)) => Err(retrieval_error_response(id, error)),
@@ -2388,7 +2428,12 @@ async fn serve_arns_path(
     if let Some(response) = blocked_response(&state.gateway, &name, None).await {
         return response;
     }
-    let resolution = match resolve_arns(&state.gateway, &state.config, name).await {
+    let resolution = match measure(
+        Stage::NameResolution,
+        resolve_arns(&state.gateway, &state.config, name),
+    )
+    .await
+    {
         Ok(Some(resolution)) => resolution,
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "Not found"),
         Err(error) => return upstream_error_response("ArNS resolution failed", error),
@@ -3339,6 +3384,7 @@ struct ResponseReader {
     state: Arc<Mutex<ResponseStreamState>>,
     idle_timeout: Duration,
     watchdog: JoinHandle<()>,
+    profile: Option<Arc<Profile>>,
 }
 
 impl AsyncRead for ResponseReader {
@@ -3363,6 +3409,13 @@ impl AsyncRead for ResponseReader {
         };
         let filled = buf.filled().len();
         let result = Pin::new(reader).poll_read(cx, buf);
+        if let Some(profile) = &self.profile {
+            match &result {
+                Poll::Ready(Ok(())) if buf.filled().len() == filled => profile.finish("complete"),
+                Poll::Ready(Err(_)) => profile.finish("failed"),
+                _ => {}
+            }
+        }
         if result.is_pending() {
             state.waker = Some(cx.waker().clone());
         } else {
@@ -3451,6 +3504,8 @@ async fn response_body(
             state,
             idle_timeout: limits.stream_idle_timeout,
             watchdog,
+            // Streaming sources retain only a weak profile after the handler returns.
+            profile: profiling::current().filter(|p| p.is_http()),
         },
         RESPONSE_CHUNK_BYTES,
     )))
@@ -3487,13 +3542,15 @@ async fn serve_verified_response(
         if direct && !verified.stable_anchor {
             None
         } else {
-            match reader
-                .lookup(
+            match measure(
+                Stage::OffsetHeaders,
+                reader.lookup(
                     id,
                     direct,
                     limits.request_timeout.min(Duration::from_millis(500)),
-                )
-                .await
+                ),
+            )
+            .await
             {
                 Ok(offsets) => offsets.filter(|offsets| {
                     u128::from(offsets.data_size) == verified.content_length as u128
@@ -3508,7 +3565,11 @@ async fn serve_verified_response(
     } else {
         None
     };
-    let mut response = verified_response(verified, resolution, headers, limits, permit).await?;
+    let mut response = measure(
+        Stage::ResponseBuild,
+        verified_response(verified, resolution, headers, limits, permit),
+    )
+    .await?;
     if let Some(offsets) = offsets {
         offsets.add_headers(response.headers_mut());
     }
@@ -3887,7 +3948,7 @@ fn html_error_response(status: StatusCode, message: &str) -> Response {
 }
 
 async fn blocked_response(gateway: &Gateway, id: &str, hash: Option<&str>) -> Option<Response> {
-    match gateway.blocking_reason(id, hash).await {
+    match measure(Stage::Policy, gateway.blocking_reason(id, hash)).await {
         Ok(None) => None,
         Ok(Some(reason)) => Some(blocked_page(id, &reason)),
         Err(error) => {
@@ -4156,6 +4217,23 @@ mod tests {
     use super::*;
     use crate::content::{ContentWriter, SpoolBudget};
     use axum::body::HttpBody as _;
+
+    #[test]
+    fn http_profiling_requires_budget_and_explicit_content_request() {
+        let budget = Semaphore::new(1);
+        let request = |path| {
+            Request::get(path)
+                .header("x-ar-io-profile", "1")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(http_profile(&Request::new(Body::empty()), &budget).is_none());
+        assert!(http_profile(&request("/ar-io/info"), &budget).is_none());
+        let profile = http_profile(&request("/raw/private-id"), &budget).unwrap();
+        assert_eq!(profile.snapshot("test")["root"], "raw");
+        drop(profile);
+        assert!(http_profile(&request("/"), &budget).is_none());
+    }
 
     const ARNS_ACCOUNT: &str = "NZ4qfQeEaLwF6jmlT8XLNtBIvGDG/foSDuHpVUuCqaQ+a2p0ioe5aC2+lbeF1KeVB3WX89Ksp18jfWPgMFBF9tJsgtCTCP9M76AI6Wt+7PHPwtgIPrVmlgBd2KoBvC2lEcnNDTc0HywBgHC2ZwAAAAAAZAAAAAAAAAAAAP4JAAAAbG9sY2NoZWtjAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     const ANT_ACCOUNT: &str = "4V5G8FIth1HvoAjpa37s8c/C2Ag+tWaWAF3YqgG8LaURyc0NNzQfLAEAAABAKwAAADNGX3lsZHFXX3p0NkNpXzQ3dy03Tzc2bFBwZWdwdTFyczdIMml5dWx0VlkAEA4AAAEAAAAAAC2+lbeF1KeVB3WX89Ksp18jfWPgMFBF9tJsgtCTCP9M/wEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
@@ -5401,10 +5479,19 @@ mod tests {
         .unwrap();
         drop(idle);
 
-        let cached = request(state.clone()).await;
+        let profile = Profile::http("raw");
+        let cached = profiling::scope(Some(profile.clone()), request(state.clone())).await;
         assert_eq!(cached.status(), StatusCode::OK);
         assert_eq!(cached.headers()["x-cache"], "HIT");
         assert_eq!(chunk_requests.load(Ordering::Relaxed), 1);
+        let body = axum::body::to_bytes(cached.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert!(!body.is_empty());
+        let snapshot = profile.snapshot("test");
+        assert_eq!(snapshot["outcome"], "complete");
+        assert_eq!(snapshot["stages"]["retrieval"]["completed"], 1);
+        assert_eq!(snapshot["stages"]["response_build"]["completed"], 1);
     }
 
     fn stream_limits() -> Config {
