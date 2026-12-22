@@ -7,8 +7,8 @@ use super::{
         ProgramAccount, SolanaObserverClient, epoch_pda, gateway_registry_pda, observation_pda,
     },
     solana_submit::{
-        Instruction, address, key_from_base58, key_from_file, set_compute_unit_limit,
-        set_compute_unit_price,
+        Instruction, MAX_PRICE, MIN_PRICE, address, key_from_base58, key_from_file,
+        priority_fee_from_slots, set_compute_unit_limit, set_compute_unit_price,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -35,11 +35,23 @@ use tokio::{
 const DEFAULT_CU: u32 = 400_000;
 const LIFECYCLE_CU: u32 = 1_000_000;
 
+fn simulated_units(value: &Value, max_cu: u32) -> Result<u32> {
+    let err = value.get("err").context("missing simulation result")?;
+    if !err.is_null() {
+        bail!("simulation failed: {err}; logs: {}", value["logs"]);
+    }
+    Ok(match value["unitsConsumed"].as_u64() {
+        Some(units) => (units.saturating_mul(12) / 10).clamp(10_000, u64::from(max_cu)) as u32,
+        None => max_cu,
+    })
+}
+
 pub struct CrankerConfig {
     pub enabled: bool,
     pub enable_cleanup: bool,
     pub enable_close: bool,
     pub batch_size: usize,
+    pub priority_fee_micro_lamports: u64,
     pub epoch_retention: u64,
     pub poll_interval_ms: Option<u64>,
     pub cleanup_min_interval_ms: Option<u64>,
@@ -90,6 +102,12 @@ impl CrankerConfig {
             enable_cleanup: flag("ENABLE_CLEANUP", true),
             enable_close: flag("CRANK_CLOSE_EPOCHS", true),
             batch_size: count("CRANK_BATCH_SIZE", 15)?,
+            priority_fee_micro_lamports: get("CRANK_PRIORITY_FEE_MICRO_LAMPORTS")
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .context("invalid CRANK_PRIORITY_FEE_MICRO_LAMPORTS")?
+                .unwrap_or(MIN_PRICE)
+                .min(MAX_PRICE),
             epoch_retention: positive("CRANK_EPOCH_RETENTION")?.unwrap_or(7),
             poll_interval_ms: positive("CRANK_POLL_INTERVAL_MS")?,
             cleanup_min_interval_ms: positive("CLEANUP_MIN_INTERVAL_MS")?,
@@ -326,6 +344,7 @@ struct Maintenance {
 pub struct EpochCranker {
     cfg: CrankerConfig,
     rpc: SolanaObserverClient,
+    fee_cache: Mutex<Option<(Instant, u64)>>,
     signer: SigningKey,
     payer: Pubkey,
     status: Arc<Mutex<CrankerStatus>>,
@@ -370,6 +389,7 @@ impl EpochCranker {
         Self {
             payer: address(&signer),
             rpc,
+            fee_cache: Mutex::new(None),
             signer,
             status,
             maintenance: Maintenance::default(),
@@ -499,6 +519,22 @@ impl EpochCranker {
         r["value"].as_u64().context("missing payer balance")
     }
 
+    async fn priority_fee(&self) -> u64 {
+        if let Some((at, price)) = *self.fee_cache.lock()
+            && at.elapsed() < Duration::from_secs(15)
+        {
+            return price;
+        }
+        let recent: Vec<Value> = self
+            .rpc
+            .rpc("getRecentPrioritizationFees", json!([]))
+            .await
+            .unwrap_or_default();
+        let price = priority_fee_from_slots(&recent, self.cfg.priority_fee_micro_lamports);
+        *self.fee_cache.lock() = Some((Instant::now(), price));
+        price
+    }
+
     async fn send(&self, ix: Instruction, cu: u32) -> Result<String> {
         Ok(self.send_batch(vec![ix], cu, &[]).await?.signature)
     }
@@ -506,14 +542,30 @@ impl EpochCranker {
     async fn send_batch(
         &self,
         mut instructions: Vec<Instruction>,
-        cu: u32,
+        max_cu: u32,
         tables: &[AddressTableLookupInput],
     ) -> Result<Confirmed> {
-        // Fixed, bounded micro-lamports per CU; never accept an unbounded fee from RPC.
+        let price = self.priority_fee().await;
         instructions.splice(
             ..0,
-            [set_compute_unit_limit(cu), set_compute_unit_price(10000)],
+            [
+                set_compute_unit_limit(max_cu),
+                set_compute_unit_price(price),
+            ],
         );
+        // The RPC replaces this placeholder blockhash before simulation.
+        let simulation = compile_and_sign_v0_tx(&self.signer, [0; 32], &instructions, tables)?;
+        let result: Value = self
+            .rpc
+            .rpc(
+                "simulateTransaction",
+                json!([
+                    STANDARD.encode(simulation),
+                    {"encoding":"base64","sigVerify":false,"replaceRecentBlockhash":true}
+                ]),
+            )
+            .await?;
+        instructions[0] = set_compute_unit_limit(simulated_units(&result["value"], max_cu)?);
         let latest: Value = self
             .rpc
             .rpc("getLatestBlockhash", json!([{"commitment":"confirmed"}]))
@@ -1702,6 +1754,57 @@ mod tests {
     }
 
     #[test]
+    fn priority_fee_config() -> Result<()> {
+        assert_eq!(config().priority_fee_micro_lamports, 100);
+        for price in [0, 1234] {
+            let cfg = CrankerConfig::parse(
+                |k| (k == "CRANK_PRIORITY_FEE_MICRO_LAMPORTS").then(|| price.to_string()),
+                CrankerProgramIds::default(),
+            )?;
+            assert_eq!(cfg.priority_fee_micro_lamports, price);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simulation_budget() -> Result<()> {
+        for (used, expected) in [(97_296, 116_755), (6_025, 10_000), (390_000, DEFAULT_CU)] {
+            let value = json!({"err":null,"unitsConsumed":used});
+            assert_eq!(simulated_units(&value, DEFAULT_CU)?, expected);
+        }
+        assert_eq!(
+            simulated_units(&json!({"err":null}), DEFAULT_CU)?,
+            DEFAULT_CU
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn simulated_race_preserves_error_and_logs() {
+        let value = json!({
+            "err":{"InstructionError":[2,{"Custom":6102}]},
+            "logs":["Program log: Instruction: FinalizeGone"]
+        });
+        let err = simulated_units(&value, DEFAULT_CU).unwrap_err();
+        assert_eq!(classify(&err.to_string()), Category::NotReady);
+    }
+
+    #[test]
+    fn priority_fee_percentile() {
+        let fee = |prices: &[u64]| {
+            let slots: Vec<_> = prices
+                .iter()
+                .map(|price| json!({"prioritizationFee":price}))
+                .collect();
+            priority_fee_from_slots(&slots, 100)
+        };
+        assert_eq!(fee(&[0, 0]), 100);
+        assert_eq!(fee(&[1, 2]), 100);
+        assert_eq!(fee(&[400, 0, 100, 300, 200]), 400);
+        assert_eq!(fee(&[3_000_000]), 2_000_000);
+    }
+
+    #[test]
     fn adaptive_and_overrides() -> Result<()> {
         let c = config();
         assert!(!c.enabled && c.enable_cleanup && c.enable_close);
@@ -1859,6 +1962,13 @@ mod tests {
                     .collect())
             }
             "getSlot" => json!(123),
+            "getRecentPrioritizationFees" => json!([{"prioritizationFee":0}]),
+            "simulateTransaction" => {
+                assert_eq!(p[1]["encoding"], "base64");
+                assert_eq!(p[1]["sigVerify"], false);
+                assert_eq!(p[1]["replaceRecentBlockhash"], true);
+                json!({"value":{"err":null,"unitsConsumed":100000}})
+            }
             "getLatestBlockhash" => {
                 json!({"value":{"blockhash":Pubkey::new_from_array([3;32]).to_string()}})
             }

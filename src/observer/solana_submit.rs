@@ -25,7 +25,21 @@ const COMPUTE_BUDGET: Pubkey =
     Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
 const SAVE_OBSERVATIONS: [u8; 8] = [211, 24, 3, 224, 44, 64, 165, 119];
 const MAX_UNITS: u32 = 1_000_000;
-const MIN_PRICE: u64 = 10_000;
+pub(super) const MIN_PRICE: u64 = 100;
+pub(super) const MAX_PRICE: u64 = 2_000_000;
+
+pub(super) fn priority_fee_from_slots(recent: &[Value], floor: u64) -> u64 {
+    let mut fees: Vec<_> = recent
+        .iter()
+        .filter_map(|v| v["prioritizationFee"].as_u64())
+        .filter(|fee| *fee > 0)
+        .collect();
+    fees.sort_unstable();
+    fees.get(fees.len() * 3 / 4)
+        .copied()
+        .unwrap_or(floor)
+        .clamp(floor, MAX_PRICE)
+}
 
 pub(super) fn address(key: &SigningKey) -> Pubkey {
     Pubkey::new_from_array(key.verifying_key().to_bytes())
@@ -464,17 +478,7 @@ impl SolanaContractReportSink {
             .client
             .rpc("getRecentPrioritizationFees", json!([]))
             .await?;
-        let mut fees: Vec<_> = recent
-            .iter()
-            .filter_map(|v| v["prioritizationFee"].as_u64())
-            .filter(|fee| *fee > 0)
-            .collect();
-        fees.sort_unstable();
-        Ok(fees
-            .get(fees.len() * 3 / 4)
-            .copied()
-            .unwrap_or(MIN_PRICE)
-            .clamp(MIN_PRICE, 2_000_000))
+        Ok(priority_fee_from_slots(&recent, MIN_PRICE))
     }
 
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {
