@@ -19,6 +19,7 @@ use tokio::time::timeout;
 use super::{now_ms, report::*, scheduler::random_sequence, solana::is_valid_arns_hostname};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const ARNS_TIMEOUT: Duration = Duration::from_secs(30);
 const REFERENCE_TTL: Duration = Duration::from_secs(300);
 const MIB: usize = 1 << 20;
 const NAME_PASS_THRESHOLD: f64 = 0.8;
@@ -38,9 +39,18 @@ struct Response {
 }
 
 // The outer deadline includes all reads; individual chunks never reset it.
-async fn request(builder: RequestBuilder, cap: usize, prefix_only: bool) -> Result<Response> {
-    timeout(REQUEST_TIMEOUT, async {
-        let mut response = builder.send().await.map_err(reqwest::Error::without_url)?;
+async fn request(
+    builder: RequestBuilder,
+    cap: usize,
+    prefix_only: bool,
+    deadline: Duration,
+) -> Result<Response> {
+    timeout(deadline, async {
+        let mut response = builder
+            .timeout(deadline)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status();
         let headers = response.headers().clone();
         let mut body = Vec::new();
@@ -128,6 +138,7 @@ pub async fn assess_ownership(
             client.get(gateway_url(host, "ar-io/info")?),
             64 * 1024,
             false,
+            REQUEST_TIMEOUT,
         )
         .await?;
         ensure!(response.status.is_success(), "HTTP {}", response.status);
@@ -180,7 +191,7 @@ impl Resolution {
 async fn arns_request(builder: RequestBuilder, cap: usize, prefix_only: bool) -> Result<Response> {
     for delay_ms in [250, 500] {
         let attempt = builder.try_clone().context("cannot clone ArNS request")?;
-        let result = request(attempt, cap, prefix_only).await;
+        let result = request(attempt, cap, prefix_only, ARNS_TIMEOUT).await;
         let retry = match &result {
             Ok(response) => matches!(response.status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
             Err(e) => {
@@ -194,7 +205,7 @@ async fn arns_request(builder: RequestBuilder, cap: usize, prefix_only: bool) ->
         }
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
-    request(builder, cap, prefix_only).await
+    request(builder, cap, prefix_only, ARNS_TIMEOUT).await
 }
 
 async fn resolve(
@@ -484,7 +495,13 @@ impl ChainSource {
     }
 
     async fn get(&self, path: &str, cap: usize) -> Result<Vec<u8>> {
-        let response = request(self.client.get(self.url.join(path)?), cap, false).await?;
+        let response = request(
+            self.client.get(self.url.join(path)?),
+            cap,
+            false,
+            REQUEST_TIMEOUT,
+        )
+        .await?;
         ensure!(
             response.status.is_success(),
             "Arweave HTTP {}",
@@ -571,9 +588,10 @@ impl OffsetAssessor {
         let url =
             gateway_url(host, &format!("chunk/{offset}")).map_err(|e| (Network, e.to_string()))?;
         let response = request(
-            self.chain.client.get(url).timeout(Duration::from_secs(7)),
+            self.chain.client.get(url),
             MIB,
             false,
+            Duration::from_secs(7),
         )
         .await
         .map_err(|e| {
@@ -653,6 +671,43 @@ impl OffsetAssessor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn arns_accepts_slow_response_on_first_attempt() -> Result<()> {
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let signal = started.clone();
+        let router = Router::new().route(
+            "/",
+            get(move || {
+                let signal = signal.clone();
+                async move {
+                    signal.notify_one();
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let probe = arns_request(client()?.get(endpoint), MIB, true);
+        tokio::pin!(probe);
+        tokio::select! {
+            _ = started.notified() => (),
+            _ = &mut probe => panic!("expected pending ArNS request"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+        let response = timeout(Duration::from_secs(2), probe).await??;
+        assert_eq!(response.body, b"ok");
+        server.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn historical_geometry_needs_only_the_trusted_index() -> Result<()> {
