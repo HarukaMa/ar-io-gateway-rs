@@ -444,22 +444,25 @@ pub fn is_valid_arns_hostname(name: &str) -> bool {
     Url::parse(&format!("https://{name}.invalid/")).is_ok()
 }
 
-pub fn select_arns_names(mut names: Vec<String>, entropy: &[u8; 32], count: usize) -> Vec<String> {
+fn prepare_arns_names(mut names: Vec<String>) -> Vec<String> {
     names.retain(|name| !name.is_empty() && is_valid_arns_hostname(name));
     names.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     names.dedup();
+    names
+}
+
+pub(super) fn select_arns_names(names: &[String], entropy: &[u8; 32], count: usize) -> Vec<String> {
     if count >= names.len() {
-        return names;
+        return names.to_vec();
     }
     let mut selected = Vec::with_capacity(count);
-    let mut used = vec![false; names.len()];
+    let mut used = BTreeSet::new();
     let mut hash = Sha256::digest(entropy);
     for _ in 0..count {
         let mut index = u32::from_be_bytes(hash[..4].try_into().unwrap()) as usize % names.len();
-        while used[index] {
+        while !used.insert(index) {
             index = (index + 1) % names.len();
         }
-        used[index] = true;
         selected.push(names[index].clone());
         hash = Sha256::digest(hash);
     }
@@ -848,8 +851,7 @@ impl SolanaObserverClient {
         Ok(names)
     }
 
-    pub async fn fetch_chosen_names(&self, epoch_index: u64, count: usize) -> Result<Vec<String>> {
-        let entropy = self.derive_shared_epoch_entropy(epoch_index).await?;
+    pub(super) async fn fetch_arns_names(&self) -> Result<Vec<String>> {
         let accounts: Vec<ProgramAccount> = self.rpc("getProgramAccounts",json!([
             self.arns_program.to_string(),{"encoding":"base64","commitment":"confirmed",
             "filters":[{"memcmp":{"offset":0,"bytes":bs58::encode(ARNS_RECORD).into_string()}}]}
@@ -862,7 +864,7 @@ impl SolanaObserverClient {
                 names.push(name);
             }
         }
-        Ok(select_arns_names(names, &entropy, count))
+        Ok(prepare_arns_names(names))
     }
 }
 
@@ -1003,12 +1005,10 @@ mod tests {
             "0vD_9nbRIPTDhoFenxzLmLpe5s1GKs7l46X7XOyapa4"
         );
         let names = ["e", "b", "bad name", "a", "a", "c", "d", ""].map(String::from);
+        let names = prepare_arns_names(names.to_vec());
+        assert_eq!(select_arns_names(&names, &entropy, 4), ["d", "b", "c", "e"]);
         assert_eq!(
-            select_arns_names(names.to_vec(), &entropy, 4),
-            ["d", "b", "c", "e"]
-        );
-        assert_eq!(
-            select_arns_names(names.to_vec(), &entropy, 5),
+            select_arns_names(&names, &entropy, 5),
             ["a", "b", "c", "d", "e"]
         );
         assert!(

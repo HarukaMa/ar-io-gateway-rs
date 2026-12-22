@@ -32,6 +32,37 @@ pub struct GatewayAssessment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_assessments: Option<GatewayOffsetAssessments>,
     pub pass: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds: Vec<GatewayRound>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayRound {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assessed_at: Option<u64>,
+    pub pass: bool,
+    pub ownership_pass: bool,
+    pub arns_pass: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset_pass: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset_inconclusive: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_names: BTreeMap<String, FailedName>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub name_totals_ms: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedName {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_status_code: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +74,8 @@ pub struct OwnershipAssessment {
     pub observed_release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
     pub pass: bool,
 }
 
@@ -71,11 +104,24 @@ pub struct ArnsNameAssessment {
     pub failure_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timings: Option<Timings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_timings: Option<Timings>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Timings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    // Unix milliseconds; the phases below are elapsed milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +130,8 @@ pub struct Timings {
     pub tcp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_byte: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +164,8 @@ pub struct OffsetSamplingAssessment {
     pub failure_category: Option<OffsetFailureCategory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_gateway_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +177,53 @@ pub enum OffsetFailureCategory {
     InvalidChunk,
     BadProof,
     Unverifiable,
+}
+
+impl GatewayRound {
+    fn from_observation(observation: &GatewayAssessment) -> Self {
+        let arns = &observation.arns_assessments;
+        let offsets = observation.offset_assessments.as_ref();
+        let mut round = Self {
+            // No round-level timestamp in saved observations. Use the last probe.
+            assessed_at: offsets
+                .into_iter()
+                .flat_map(|o| &o.assessments)
+                .map(|sample| sample.assessed_at)
+                .chain(
+                    observation
+                        .ownership_assessment
+                        .timings
+                        .as_ref()
+                        .and_then(|t| t.end)
+                        .and_then(|ms| u64::try_from(ms).ok())
+                        .map(|ms| ms / 1000),
+                )
+                .max(),
+            pass: observation.pass,
+            ownership_pass: observation.ownership_assessment.pass,
+            arns_pass: arns.pass,
+            offset_pass: offsets.map(|o| o.pass),
+            offset_inconclusive: offsets.and_then(|o| o.inconclusive),
+            ..Default::default()
+        };
+        for (name, probe) in arns.prescribed_names.iter().chain(&arns.chosen_names) {
+            round.assessed_at = round.assessed_at.max(Some(probe.assessed_at));
+            if !probe.pass {
+                round.failed_names.insert(
+                    name.clone(),
+                    FailedName {
+                        failure_reason: probe.failure_reason.clone(),
+                        expected_status_code: probe.expected_status_code,
+                        resolved_status_code: probe.resolved_status_code,
+                    },
+                );
+            }
+            if let Some(total) = probe.timings.as_ref().and_then(|t| t.total) {
+                round.name_totals_ms.insert(name.clone(), total);
+            }
+        }
+        round
+    }
 }
 
 /// Observations are in completion order. Only the composite verdict is voted.
@@ -150,6 +247,10 @@ pub fn aggregate_gateway_observations(
         .unwrap_or(last)
         .clone();
     best.pass = observations.iter().filter(|o| o.pass).count() >= MAJORITY_VOTE_THRESHOLD;
+    best.rounds = observations
+        .iter()
+        .map(GatewayRound::from_observation)
+        .collect();
     best
 }
 
@@ -276,8 +377,61 @@ mod tests {
                 .collect();
             let mut expected = observations[best].clone();
             expected.pass = verdict;
-            assert_eq!(aggregate_gateway_observations(&observations, &[]), expected);
+            let mut result = aggregate_gateway_observations(&observations, &[]);
+            assert_eq!(
+                result.rounds.iter().map(|r| r.pass).collect::<Vec<_>>(),
+                votes
+            );
+            result.rounds.clear();
+            assert_eq!(result, expected);
         }
+    }
+
+    #[test]
+    fn rounds_explain_failed_majority_with_passing_details() {
+        let mut failed = sample(&["A"], Some("A"), false);
+        failed.offset_assessments = Some(GatewayOffsetAssessments {
+            inconclusive: Some(true),
+            ..Default::default()
+        });
+        failed.arns_assessments.chosen_names.insert(
+            "name".into(),
+            ArnsNameAssessment {
+                assessed_at: 123,
+                expected_status_code: Some(200),
+                resolved_status_code: Some(503),
+                failure_reason: Some("observed GET: HTTP 503".into()),
+                timings: Some(Timings {
+                    total: Some(25.5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let mut passed = sample(&["A"], Some("A"), true);
+        passed.arns_assessments.pass = true;
+        let result = aggregate_gateway_observations(&[failed.clone(), failed, passed], &[]);
+        assert!(!result.pass);
+        assert!(result.arns_assessments.pass);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            value["rounds"][0],
+            json!({
+                "assessedAt":123,"pass":false,"ownershipPass":true,"arnsPass":false,
+                "offsetPass":false,"offsetInconclusive":true,
+                "failedNames":{"name":{"failureReason":"observed GET: HTTP 503",
+                    "expectedStatusCode":200,"resolvedStatusCode":503}},
+                "nameTotalsMs":{"name":25.5}
+            })
+        );
+        assert_eq!(
+            value["rounds"][2],
+            json!({"pass":true,"ownershipPass":true,"arnsPass":true})
+        );
+        assert_eq!(
+            serde_json::from_value::<GatewayAssessment>(value).unwrap(),
+            result
+        );
     }
 
     #[test]

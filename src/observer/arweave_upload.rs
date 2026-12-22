@@ -141,6 +141,59 @@ impl ArweaveJwk {
     }
 }
 
+fn gzip_report(report: &ObserverReport) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    serde_json::to_writer(&mut encoder, report)?;
+    Ok(encoder.finish()?)
+}
+
+fn fee_chunks(size: usize) -> usize {
+    size.div_ceil(MAX_CHUNK_SIZE)
+}
+
+fn fit_report(mut report: ObserverReport) -> Result<(ObserverReport, Vec<u8>)> {
+    let gzip = gzip_report(&report)?;
+    let chunks = fee_chunks(gzip.len());
+    if chunks == 1 {
+        return Ok((report, gzip));
+    }
+
+    let mut base = report.clone();
+    for gateway in base.gateway_assessments.values_mut() {
+        gateway.rounds.clear();
+        gateway.ownership_assessment.timings = None;
+        let arns = &mut gateway.arns_assessments;
+        for name in arns
+            .prescribed_names
+            .values_mut()
+            .chain(arns.chosen_names.values_mut())
+        {
+            name.timings = None;
+            name.reference_timings = None;
+        }
+        if let Some(offsets) = &mut gateway.offset_assessments {
+            for offset in &mut offsets.assessments {
+                offset.timings = None;
+            }
+        }
+    }
+    let base_gzip = gzip_report(&base)?;
+    let budget = fee_chunks(base_gzip.len());
+    if chunks <= budget {
+        return Ok((report, gzip));
+    }
+
+    // Prefer the upstream timings over our extra round summaries.
+    for gateway in report.gateway_assessments.values_mut() {
+        gateway.rounds.clear();
+    }
+    let timings = gzip_report(&report)?;
+    if fee_chunks(timings.len()) <= budget {
+        return Ok((report, timings));
+    }
+    Ok((base, base_gzip))
+}
+
 struct Chunk {
     range: Range<usize>,
     path: Vec<u8>,
@@ -344,7 +397,7 @@ impl Default for SeedConfig {
 
 pub struct ArweaveReportSink {
     client: Client,
-    arweave_url: Url,
+    graphql_url: Url,
     upload_url: Url,
     wallet: Arc<ArweaveJwk>,
     seed: Option<SeedConfig>,
@@ -352,7 +405,7 @@ pub struct ArweaveReportSink {
 
 impl ArweaveReportSink {
     pub fn new(
-        arweave_url: Url,
+        graphql_url: Url,
         upload_url: Url,
         wallet: ArweaveJwk,
         seed: Option<SeedConfig>,
@@ -362,7 +415,7 @@ impl ArweaveReportSink {
             .build()?;
         Ok(Self::with_client(
             client,
-            arweave_url,
+            graphql_url,
             upload_url,
             wallet,
             seed,
@@ -371,14 +424,14 @@ impl ArweaveReportSink {
 
     pub(super) fn with_client(
         client: Client,
-        arweave_url: Url,
+        graphql_url: Url,
         upload_url: Url,
         wallet: ArweaveJwk,
         seed: Option<SeedConfig>,
     ) -> Self {
         Self {
             client,
-            arweave_url,
+            graphql_url,
             upload_url,
             wallet: Arc::new(wallet),
             seed,
@@ -402,7 +455,7 @@ impl ArweaveReportSink {
         });
         let request = self
             .client
-            .post(self.arweave_url.join("/graphql")?)
+            .post(self.graphql_url.join("/graphql")?)
             .json(&body);
         let reply: Value = serde_json::from_slice(&request_body(request, 64 * 1024).await?)?;
         ensure!(
@@ -422,18 +475,22 @@ impl ArweaveReportSink {
         Ok(Some(id.to_owned()))
     }
 
-    pub async fn save_report(&self, report: &ObserverReport) -> Result<String> {
-        let tags = report_tags(report);
-        if let Some(id) = self.existing_tx_id(&tags).await? {
-            return Ok(id);
-        }
-        let report = report.clone();
-        let data = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
-            serde_json::to_writer(&mut encoder, &report)?;
-            Ok(ReportData::new(encoder.finish()?))
+    pub async fn save_report(
+        &self,
+        report: ObserverReport,
+        directory: &Path,
+    ) -> Result<(ObserverReport, String)> {
+        let directory = directory.to_owned();
+        let (report, data) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (report, gzip) = fit_report(report)?;
+            report.write_to(&directory)?;
+            Ok((report, ReportData::new(gzip)))
         })
         .await??;
+        let tags = report_tags(&report);
+        if let Some(id) = self.existing_tx_id(&tags).await? {
+            return Ok((report, id));
+        }
         let anchor = self.client.get(self.upload_url.join("/tx_anchor")?);
         let price = self.client.get(
             self.upload_url
@@ -484,7 +541,7 @@ impl ArweaveReportSink {
                 }
             });
         }
-        Ok(id)
+        Ok((report, id))
     }
 }
 
@@ -635,6 +692,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::{
+        observer::report::{GatewayRound, Timings, failed_gateway_summary_from_report},
         transactions::{decode_transaction, verify_transaction},
         validate_data_path,
     };
@@ -677,6 +735,53 @@ pub(super) mod tests {
             .err()
             .unwrap();
         assert!(!format!("{error:#}").contains("private-value"));
+    }
+
+    #[test]
+    fn fee_counts_exact_chunk_multiples_without_empty_leaves() {
+        for chunks in [1, 2, 3] {
+            let boundary = chunks * MAX_CHUNK_SIZE;
+            assert_eq!(fee_chunks(boundary - 1), chunks);
+            assert_eq!(fee_chunks(boundary), chunks);
+            assert_eq!(fee_chunks(boundary + 1), chunks + 1);
+        }
+    }
+
+    #[test]
+    fn oversized_rounds_keep_timings_and_votes_in_the_original_tier() -> Result<()> {
+        let mut expected = report();
+        let gateway = expected
+            .gateway_assessments
+            .entry("gateway".into())
+            .or_default();
+        gateway
+            .ownership_assessment
+            .expected_wallets
+            .push("wallet".into());
+        gateway.ownership_assessment.timings = Some(Timings {
+            total: Some(12.5),
+            ..Default::default()
+        });
+        let mut enriched = expected.clone();
+        let gateway = enriched.gateway_assessments.get_mut("gateway").unwrap();
+        gateway.rounds.push(GatewayRound {
+            name_totals_ms: (0..10000u32)
+                .map(|i| (B64.encode(sha256(&[&i.to_be_bytes()])), 12.5))
+                .collect(),
+            ..Default::default()
+        });
+        assert!(gzip_report(&enriched)?.len() > MAX_CHUNK_SIZE);
+        let failures = failed_gateway_summary_from_report(&enriched);
+        assert_eq!(failures, ["wallet"]);
+        let (fitted, gzip) = fit_report(enriched)?;
+        assert_eq!(fitted, expected);
+        assert!(gzip.len() <= MAX_CHUNK_SIZE);
+        let mut bytes = Vec::new();
+        GzDecoder::new(gzip.as_slice()).read_to_end(&mut bytes)?;
+        let replay = ObserverReport::from_json(&bytes)?;
+        assert_eq!(replay, fitted);
+        assert_eq!(failed_gateway_summary_from_report(&replay), failures);
+        Ok(())
     }
 
     #[test]
@@ -740,7 +845,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    async fn mock(routes: Router) -> Result<Url> {
+    pub(in crate::observer) async fn mock(routes: Router) -> Result<Url> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let routes = routes.route(
@@ -769,7 +874,39 @@ pub(super) mod tests {
         ))
         .await?;
         let sink = ArweaveReportSink::new(url.clone(), url, wallet, None)?;
-        assert_eq!(sink.save_report(&report()).await?, B64.encode([3; 32]));
+        let directory = tempfile::tempdir()?;
+        let (_, id) = sink.save_report(report(), directory.path()).await?;
+        assert_eq!(id, B64.encode([3; 32]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graphql_errors_with_empty_edges_do_not_start_upload() -> Result<()> {
+        let graphql = mock(Router::new().route(
+            "/graphql",
+            post(|| async {
+                Json(json!({
+                    "errors": [{"message": "lookup failed"}],
+                    "data": {"transactions": {"edges": []}}
+                }))
+            }),
+        ))
+        .await?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let upload = mock(Router::new().fallback(move || async move {
+            seen.fetch_add(1, Ordering::Relaxed);
+            StatusCode::BAD_REQUEST
+        }))
+        .await?;
+        let sink = ArweaveReportSink::new(graphql, upload, wallet(), None)?;
+        let directory = tempfile::tempdir()?;
+        let error = sink
+            .save_report(report(), directory.path())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Report lookup returned GraphQL errors");
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
         Ok(())
     }
 
@@ -795,15 +932,21 @@ pub(super) mod tests {
         .await?;
         let sink = ArweaveReportSink::new(url.clone(), url, wallet(), None)?;
         let mut report = report();
-        report
+        let ownership = &mut report
             .gateway_assessments
             .entry("gateway".into())
             .or_default()
-            .ownership_assessment
-            .expected_wallets = (0..10000u32)
+            .ownership_assessment;
+        ownership.timings = Some(Timings {
+            total: Some(12.5),
+            ..Default::default()
+        });
+        ownership.expected_wallets = (0..10000u32)
             .map(|i| B64.encode(sha256(&[&i.to_be_bytes()])))
             .collect();
-        let id = sink.save_report(&report).await?;
+        let directory = tempfile::tempdir()?;
+        let (saved_report, id) = sink.save_report(report.clone(), directory.path()).await?;
+        assert_eq!(saved_report, report);
         let requests = requests.lock().unwrap();
         assert!(requests.len() >= 3);
         let tx = decode_transaction(requests[0].clone())?;
@@ -819,6 +962,7 @@ pub(super) mod tests {
         let mut bytes = Vec::new();
         GzDecoder::new(gzip.as_slice()).read_to_end(&mut bytes)?;
         assert_eq!(bytes, report.to_json()?);
+        assert_eq!(bytes, fs::read(directory.path().join("epoch-12.json"))?);
         Ok(())
     }
 

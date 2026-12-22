@@ -31,7 +31,7 @@ use super::{
     scheduler::{ObservationState, composite_entropy},
     solana::{
         EpochParams, GatewayHosts, GatewayRegistrySlot, SolanaObserverClient,
-        build_observation_bitmap, resolve_observation_gateway_count,
+        build_observation_bitmap, resolve_observation_gateway_count, select_arns_names,
     },
     solana_submit::{self, SolanaContractReportSink},
 };
@@ -39,6 +39,7 @@ use super::{
 pub const USAGE: &str = "ar-io-observer [--dry-run | --live] [--once] [--listen 127.0.0.1:5050] [--data-dir DIR] [--observer-wallet ADDRESS]
 Defaults to dry-run. Set OBSERVER_WALLET or run every entry in AR_IO_IDENTITIES_FILE.
 --live or OBSERVER_LIVE=true uploads and submits reports. Requires Solana keys and ARWEAVE_UPLOAD_KEY_FILE or ARWEAVE_UPLOAD_JWK.
+Report lookup uses ARWEAVE_GRAPHQL_URL (default https://arweave.net). Uploads use ARWEAVE_UPLOAD_URL (default ARWEAVE_URL).
 ENABLE_EPOCH_CRANKING=true also cranks epochs in live mode with SOLANA_KEYPAIR_PATH or SOLANA_PRIVATE_KEY.";
 
 #[derive(Deserialize)]
@@ -325,7 +326,7 @@ struct SharedEpoch {
     assessor: GatewayAssessor,
     hosts: OnceCell<GatewayHosts>,
     prescribed: OnceCell<Vec<String>>,
-    chosen: OnceCell<Vec<String>>,
+    arns_names: OnceCell<Vec<String>>,
 }
 
 struct Shared {
@@ -474,11 +475,13 @@ impl IdentityRunner {
                 }
                 epoch.prescribed.get_or_init(|| async { names }).await
             };
-            let chosen = epoch
-                .chosen
-                .get_or_try_init(|| rpc.fetch_chosen_names(index, 8))
-                .await?;
-            state.chosen_names.clone_from(chosen);
+            if state.chosen_names.is_empty() {
+                let names = epoch
+                    .arns_names
+                    .get_or_try_init(|| rpc.fetch_arns_names())
+                    .await?;
+                state.chosen_names = select_arns_names(names, &state.entropy, 8);
+            }
             state.prescribed_names.clone_from(prescribed);
             state.save(&self.directory)?;
         }
@@ -514,10 +517,8 @@ impl IdentityRunner {
             }
             if live.uploaded.is_none() {
                 let report = build_report(state);
-                report.write_to(&self.reports)?;
                 let upload = shared.upload.as_ref().context("missing live report sink")?;
-                let id = upload.save_report(&report).await?;
-                live.uploaded = Some((report, id));
+                live.uploaded = Some(upload.save_report(report, &self.reports).await?);
             }
             // Retry a failed Solana submission without paying for another upload.
             let (report, id) = live.uploaded.as_ref().unwrap();
@@ -569,15 +570,20 @@ impl ContinuousObserver {
         let upload = if config.live {
             let wallet = ArweaveJwk::from_env()?
                 .context("live mode requires ARWEAVE_UPLOAD_KEY_FILE or ARWEAVE_UPLOAD_JWK")?;
-            let url = match env::var("ARWEAVE_UPLOAD_URL") {
+            let graphql_url = match env::var("ARWEAVE_GRAPHQL_URL") {
+                Ok(value) => value.parse()?,
+                Err(env::VarError::NotPresent) => "https://arweave.net".parse()?,
+                Err(e) => return Err(e.into()),
+            };
+            let upload_url = match env::var("ARWEAVE_UPLOAD_URL") {
                 Ok(value) => value.parse()?,
                 Err(env::VarError::NotPresent) => config.arweave.clone(),
                 Err(e) => return Err(e.into()),
             };
             Some(ArweaveReportSink::with_client(
                 client.clone(),
-                config.arweave.clone(),
-                url,
+                graphql_url,
+                upload_url,
                 wallet,
                 Some(SeedConfig::default()),
             ))
@@ -654,7 +660,7 @@ impl ContinuousObserver {
                 )?,
                 hosts: OnceCell::new(),
                 prescribed: OnceCell::new(),
-                chosen: OnceCell::new(),
+                arns_names: OnceCell::new(),
             });
         }
         let epoch = self.epoch.as_ref().unwrap();
@@ -894,10 +900,10 @@ mod tests {
                     data[16] = 1;
                     data[24..32].copy_from_slice(&i64::MAX.to_le_bytes());
                     data[112] = 1;
-                    data[124] = 2;
+                    data[124] = 3;
                     data[129] = 1;
                     data[130] = bump;
-                    for (slot, seed) in [7, 8].into_iter().enumerate() {
+                    for (slot, seed) in [7, 8, 9].into_iter().enumerate() {
                         let start = 6132 + 32 * slot;
                         data[start..start + 32].copy_from_slice(
                             SigningKey::from_bytes(&[seed; 32])
@@ -905,7 +911,7 @@ mod tests {
                                 .as_bytes(),
                         );
                     }
-                    data[9396] = 2;
+                    data[9396] = 4;
                     data
                 } else {
                     assert_eq!(
@@ -951,7 +957,7 @@ mod tests {
     async fn live_only_prescribed_observer_schedules_uploads_and_submits() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut entries = vec![];
-        for seed in [7, 8, 9] {
+        for seed in [7, 8, 9, 10] {
             let key = SigningKey::from_bytes(&[seed; 32]);
             let file = format!("key-{seed}");
             fs::write(
@@ -967,11 +973,12 @@ mod tests {
         let submitted = Arc::new(Mutex::new(Vec::new()));
         let saved = uploads.clone();
         let sent = submitted.clone();
+        let graphql_url = crate::observer::arweave_upload::tests::mock(Router::new().route(
+            "/graphql",
+            post(|| async { Json(json!({"data":{"transactions":{"edges":[]}}})) }),
+        ))
+        .await?;
         let routes = Router::new()
-            .route(
-                "/graphql",
-                post(|| async { Json(json!({"data":{"transactions":{"edges":[]}}})) }),
-            )
             .route(
                 "/tx_anchor",
                 get(|| async { URL_SAFE_NO_PAD.encode([8; 48]) }),
@@ -1008,16 +1015,47 @@ mod tests {
         let config = fixture_config(dir.path(), identities, url.clone(), true);
         let upload = ArweaveReportSink::with_client(
             client.clone(),
-            url.clone(),
+            graphql_url,
             url,
             crate::observer::arweave_upload::tests::wallet(),
             None,
         );
         let mut observer = ContinuousObserver::with_client(config, client, Some(upload))?;
+        for (runner, seed) in observer.runners.iter().zip([1u8, 2]) {
+            fs::write(runner.directory.join("local-seed"), [seed; 32])?;
+        }
         observer.cycle().await?;
-        for skipped in &observer.runners[1..] {
+        for skipped in &observer.runners[2..] {
             assert_eq!(skipped.skipped_epoch, Some(42));
             assert!(ObservationState::load(&skipped.directory)?.is_none());
+        }
+        let epoch = observer.epoch.as_ref().unwrap();
+        let names: Vec<_> = (0..32).map(|i| format!("name{i:02}")).collect();
+        epoch.prescribed.set(vec!["prescribed".into()]).unwrap();
+        epoch.arns_names.set(names).unwrap();
+        observer.cycle().await?;
+        let epoch = observer.epoch.as_ref().unwrap();
+        // Upstream RandomArnsNamesSource for this epoch and the two local seeds.
+        let choices = [[4, 10, 3, 22, 18, 17, 5, 26], [9, 6, 23, 14, 26, 7, 24, 29]]
+            .map(|indices| indices.map(|i| format!("name{i:02}")));
+        for (runner, chosen) in observer.runners.iter().zip(&choices) {
+            let state = runner.state.as_ref().unwrap();
+            assert_eq!(state.prescribed_names, ["prescribed"]);
+            assert_eq!(state.shared_entropy, epoch.entropy);
+            assert_eq!(
+                state.entropy,
+                composite_entropy(&runner.directory, &epoch.entropy)?
+            );
+            assert_eq!(&state.chosen_names, chosen);
+        }
+
+        observer.epoch = None;
+        for runner in &mut observer.runners[..2] {
+            runner.state = ObservationState::load(&runner.directory)?;
+        }
+        observer.cycle().await?;
+        for (runner, chosen) in observer.runners.iter().zip(choices) {
+            assert_eq!(runner.state.as_ref().unwrap().chosen_names, chosen);
         }
         let state = observer.runners[0].state.as_mut().unwrap();
         assert_eq!(state.pending_observations.len(), 3);

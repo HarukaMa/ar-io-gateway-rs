@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{StreamExt, stream};
 use reqwest::{
@@ -44,13 +44,18 @@ async fn request(
     cap: usize,
     prefix_only: bool,
     deadline: Duration,
+    timings: &mut Timings,
 ) -> Result<Response> {
-    timeout(deadline, async {
+    let start = now_ms();
+    let clock = Instant::now();
+    let mut headers_at = None;
+    let result = timeout(deadline, async {
         let mut response = builder
             .timeout(deadline)
             .send()
             .await
             .map_err(reqwest::Error::without_url)?;
+        headers_at = Some(clock.elapsed());
         let status = response.status();
         let headers = response.headers().clone();
         let mut body = Vec::new();
@@ -77,7 +82,40 @@ async fn request(
             body,
         })
     })
-    .await?
+    .await;
+    let elapsed = clock.elapsed();
+    let ms = |duration: Duration| duration.as_micros() as f64 / 1000.0;
+    *timings = Timings {
+        start: Some(start),
+        response: headers_at.map(|d| start + d.as_millis() as i64),
+        end: Some(start + elapsed.as_millis() as i64),
+        // Reqwest exposes response headers, not socket or upload events.
+        // This first-byte approximation includes connection setup.
+        first_byte: headers_at.map(ms),
+        download: headers_at.map(|d| ms(elapsed - d)),
+        total: Some(ms(elapsed)),
+        ..Default::default()
+    };
+    result?
+}
+
+fn request_cause(error: &anyhow::Error) -> String {
+    if error.is::<tokio::time::error::Elapsed>() {
+        return "request timed out".into();
+    }
+    if let Some(e) = error.downcast_ref::<reqwest::Error>() {
+        let cause = if e.is_timeout() {
+            "request timed out"
+        } else if e.is_connect() {
+            "connection failed"
+        } else if e.is_body() || e.is_decode() {
+            "response body read failed"
+        } else {
+            "request failed"
+        };
+        return cause.into();
+    }
+    error.to_string()
 }
 
 fn gateway_url(host: &str, path: &str) -> Result<Url> {
@@ -133,19 +171,26 @@ pub async fn assess_ownership(
     host: &str,
     expected_wallets: &[String],
 ) -> OwnershipAssessment {
+    let mut timings = Timings::default();
     let info = async {
         let response = request(
             client.get(gateway_url(host, "ar-io/info")?),
             64 * 1024,
             false,
             REQUEST_TIMEOUT,
+            &mut timings,
         )
         .await?;
         ensure!(response.status.is_success(), "HTTP {}", response.status);
-        Ok(serde_json::from_slice(&response.body)?)
+        serde_json::from_slice(&response.body).context("invalid gateway info JSON")
     }
     .await;
-    ownership(expected_wallets, info)
+    let mut assessment = ownership(
+        expected_wallets,
+        info.map_err(|e| anyhow::anyhow!("observed GET /ar-io/info: {}", request_cause(&e))),
+    );
+    assessment.timings = timings.start.map(|_| timings);
+    assessment
 }
 
 #[derive(Clone, Default)]
@@ -188,10 +233,16 @@ impl Resolution {
     }
 }
 
-async fn arns_request(builder: RequestBuilder, cap: usize, prefix_only: bool) -> Result<Response> {
-    for delay_ms in [250, 500] {
-        let attempt = builder.try_clone().context("cannot clone ArNS request")?;
-        let result = request(attempt, cap, prefix_only, ARNS_TIMEOUT).await;
+async fn arns_request(
+    builder: RequestBuilder,
+    cap: usize,
+    prefix_only: bool,
+    timings: &mut Timings,
+) -> Result<Response> {
+    for (attempt, delay_ms) in [250, 500, 0].into_iter().enumerate() {
+        let builder = builder.try_clone().context("cannot clone ArNS request")?;
+        let result = request(builder, cap, prefix_only, ARNS_TIMEOUT, timings).await;
+        timings.attempts = (attempt > 0).then_some(attempt as u8 + 1);
         let retry = match &result {
             Ok(response) => matches!(response.status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
             Err(e) => {
@@ -200,12 +251,36 @@ async fn arns_request(builder: RequestBuilder, cap: usize, prefix_only: bool) ->
                         .is_some_and(|e| e.is_timeout() || e.is_connect())
             }
         };
-        if !retry {
+        if !retry || delay_ms == 0 {
             return result;
         }
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
-    request(builder, cap, prefix_only, ARNS_TIMEOUT).await
+    unreachable!()
+}
+
+#[derive(Default)]
+struct ArnsProbe {
+    stage: String,
+    status: Option<u16>,
+    timings: Timings,
+}
+
+impl ArnsProbe {
+    fn into_timings(mut self) -> Option<Timings> {
+        self.timings.start?;
+        self.timings.stage = Some(self.stage);
+        Some(self.timings)
+    }
+
+    fn failure(&self, side: &str, error: &anyhow::Error) -> String {
+        let stage = if self.stage.is_empty() {
+            "setup"
+        } else {
+            &self.stage
+        };
+        format!("{side} {stage}: {}", request_cause(error))
+    }
 }
 
 async fn resolve(
@@ -214,6 +289,7 @@ async fn resolve(
     name: &str,
     entropy: &[u8; 32],
     reference_length: Option<u64>,
+    probe: &mut ArnsProbe,
 ) -> Result<Resolution> {
     ensure!(
         is_valid_arns_hostname(name) && !name.is_empty() && !name.contains('.'),
@@ -226,12 +302,25 @@ async fn resolve(
         "invalid ArNS label"
     );
     url.set_host(Some(&format!("{name}.{host}")))?;
+    resolve_url(client, url, entropy, reference_length, probe).await
+}
+
+async fn resolve_url(
+    client: &Client,
+    url: Url,
+    entropy: &[u8; 32],
+    reference_length: Option<u64>,
+    probe: &mut ArnsProbe,
+) -> Result<Resolution> {
+    probe.stage = "HEAD".into();
     let head = arns_request(
         client.head(url.clone()).header(ACCEPT_ENCODING, "identity"),
         0,
         false,
+        &mut probe.timings,
     )
     .await?;
+    probe.status = Some(head.status.as_u16());
     let mut result = Resolution::from_response(&head)?;
     if result.status == 404 {
         return Ok(result);
@@ -241,26 +330,40 @@ async fn resolve(
     let length = reference_length.or(result.length).unwrap_or_default();
     if length > MIB as u64 {
         result.range_entropy = Some(*entropy);
-        for r in random_sequence(entropy).take(5) {
+        // Node uses HEAD timings when the digest comes from ranges.
+        let head_probe = std::mem::take(probe);
+        for (index, r) in random_sequence(entropy).take(5).enumerate() {
+            probe.stage = format!("GET range {}", index + 1);
+            probe.status = None;
             let start = (r * (length - 200) as f64) as u64;
             let end = start.checked_add(199).context("range overflow")?;
             let part = arns_request(
                 get().header(RANGE, format!("bytes={start}-{end}")),
                 200,
                 false,
+                &mut probe.timings,
             )
             .await?;
+            probe.status = Some(part.status.as_u16());
             if part.status == StatusCode::NOT_FOUND {
+                *probe = head_probe;
+                probe.stage = format!("HEAD (GET range {}: HTTP 404)", index + 1);
                 return Ok(result);
             }
+            ensure!(part.status.is_success(), "HTTP {}", part.status);
             ensure!(
-                part.status.is_success() && part.body.len() == 200,
-                "invalid ArNS range response"
+                part.body.len() == 200,
+                "expected 200 bytes, received {}",
+                part.body.len()
             );
             hash.update(part.body);
         }
+        *probe = head_probe;
     } else {
-        let response = arns_request(get(), MIB, true).await?;
+        probe.stage = "GET".into();
+        probe.status = None;
+        let response = arns_request(get(), MIB, true, &mut probe.timings).await?;
+        probe.status = Some(response.status.as_u16());
         result = Resolution::from_response(&response)?;
         if result.status == 404 {
             return Ok(result);
@@ -295,7 +398,7 @@ fn compare(reference: Resolution, observed: Resolution) -> ArnsNameAssessment {
         resolved_data_hash: observed.digest,
         pass: mismatches.is_empty(),
         failure_reason: (!mismatches.is_empty()).then(|| mismatches.join(", ")),
-        timings: None,
+        ..Default::default()
     }
 }
 
@@ -344,7 +447,9 @@ impl GatewayAssessor {
         name: &str,
         exclude_fqdns: &[&str],
         entropy: &[u8; 32],
+        probe: &mut ArnsProbe,
     ) -> Result<Resolution> {
+        let mut last_error = anyhow::anyhow!("No independent reference resolution available");
         for host in &self.references {
             if excluded(host, exclude_fqdns) {
                 continue;
@@ -364,23 +469,29 @@ impl GatewayAssessor {
                             .is_none_or(|seed| seed == entropy)
                 })
             {
+                *probe = ArnsProbe::default();
                 return Ok(result.clone());
             }
-            if let Ok(result) = resolve(&self.client, host, name, entropy, None).await {
-                if result.status != 404 && (result.id.is_none() || result.ttl.is_none()) {
-                    continue;
+            *probe = ArnsProbe::default();
+            match resolve(&self.client, host, name, entropy, None, probe).await {
+                Err(error) => last_error = error,
+                Ok(result) => {
+                    if result.status != 404 && (result.id.is_none() || result.ttl.is_none()) {
+                        last_error = anyhow::anyhow!("missing ArNS id or TTL header");
+                        continue;
+                    }
+                    let mut cache = self.cache.lock().unwrap();
+                    if cache.len() >= 256 {
+                        cache.retain(|_, (at, _)| at.elapsed() < REFERENCE_TTL);
+                    }
+                    if cache.len() < 256 {
+                        cache.insert(key, (Instant::now(), result.clone()));
+                    }
+                    return Ok(result);
                 }
-                let mut cache = self.cache.lock().unwrap();
-                if cache.len() >= 256 {
-                    cache.retain(|_, (at, _)| at.elapsed() < REFERENCE_TTL);
-                }
-                if cache.len() < 256 {
-                    cache.insert(key, (Instant::now(), result.clone()));
-                }
-                return Ok(result);
             }
         }
-        bail!("No independent reference resolution available")
+        Err(last_error)
     }
 
     async fn names(
@@ -396,21 +507,43 @@ impl GatewayAssessor {
             .collect();
         stream::iter(valid)
             .map(|name| async move {
-                let assessment: Result<_> = async {
-                    let reference = self.reference(&name, &[host], entropy).await?;
-                    let observed =
-                        resolve(&self.client, host, &name, entropy, reference.length).await?;
-                    Ok(compare(reference, observed))
-                }
-                .await;
-                (
-                    name,
-                    assessment.unwrap_or_else(|e| ArnsNameAssessment {
+                let mut reference_probe = ArnsProbe::default();
+                let mut observed_probe = ArnsProbe::default();
+                let mut assessment = match self
+                    .reference(&name, &[host], entropy, &mut reference_probe)
+                    .await
+                {
+                    Err(error) => ArnsNameAssessment {
                         assessed_at: now_ms() as u64 / 1000,
-                        failure_reason: Some(e.to_string().chars().take(512).collect()),
+                        expected_status_code: reference_probe.status,
+                        failure_reason: Some(reference_probe.failure("reference", &error)),
                         ..Default::default()
-                    }),
-                )
+                    },
+                    Ok(reference) => match resolve(
+                        &self.client,
+                        host,
+                        &name,
+                        entropy,
+                        reference.length,
+                        &mut observed_probe,
+                    )
+                    .await
+                    {
+                        Ok(observed) => compare(reference, observed),
+                        Err(error) => ArnsNameAssessment {
+                            assessed_at: now_ms() as u64 / 1000,
+                            expected_status_code: Some(reference.status),
+                            expected_id: reference.id,
+                            expected_data_hash: reference.digest,
+                            resolved_status_code: observed_probe.status,
+                            failure_reason: Some(observed_probe.failure("observed", &error)),
+                            ..Default::default()
+                        },
+                    },
+                };
+                assessment.timings = observed_probe.into_timings();
+                assessment.reference_timings = reference_probe.into_timings();
+                (name, assessment)
             })
             .buffer_unordered(5)
             .collect()
@@ -443,6 +576,7 @@ impl GatewayAssessor {
             ownership_assessment,
             arns_assessments,
             offset_assessments: Some(offsets),
+            rounds: Vec::new(),
             pass,
         }
     }
@@ -500,6 +634,7 @@ impl ChainSource {
             cap,
             false,
             REQUEST_TIMEOUT,
+            &mut Timings::default(),
         )
         .await?;
         ensure!(
@@ -583,6 +718,7 @@ impl OffsetAssessor {
         host: &str,
         offset: u64,
         height: u64,
+        timings: &mut Timings,
     ) -> Result<(), (OffsetFailureCategory, String)> {
         use OffsetFailureCategory::*;
         let url =
@@ -592,6 +728,7 @@ impl OffsetAssessor {
             MIB,
             false,
             Duration::from_secs(7),
+            timings,
         )
         .await
         .map_err(|e| {
@@ -605,10 +742,16 @@ impl OffsetAssessor {
             } else {
                 InvalidChunk
             };
-            (category, e.to_string())
+            (
+                category,
+                format!("observed GET chunk: {}", request_cause(&e)),
+            )
         })?;
         if !response.status.is_success() {
-            return Err((HttpStatus, format!("HTTP {}", response.status)));
+            return Err((
+                HttpStatus,
+                format!("observed GET chunk: HTTP {}", response.status),
+            ));
         }
         let chunk: crate::Chunk = serde_json::from_slice(&response.body)
             .map_err(|_| (InvalidChunk, "Invalid chunk response".into()))?;
@@ -621,7 +764,12 @@ impl OffsetAssessor {
         let geometry = timeout(Duration::from_secs(30), self.chain.geometry(offset, height))
             .await
             .map_err(|_| (Unverifiable, "Chain lookup timed out".into()))?
-            .map_err(|e| (Unverifiable, e.to_string()))?;
+            .map_err(|e| {
+                (
+                    Unverifiable,
+                    format!("reference chain: {}", request_cause(&e)),
+                )
+            })?;
         crate::verify_chunk_proof(chunk, offset.into(), &geometry, None)
             .map(|_| ())
             .map_err(|e| (BadProof, e.to_string()))
@@ -640,7 +788,8 @@ impl OffsetAssessor {
                 offset,
                 ..Default::default()
             };
-            match self.probe(host, offset, height).await {
+            let mut timings = Timings::default();
+            match self.probe(host, offset, height, &mut timings).await {
                 Ok(()) => {
                     sample.pass = true;
                     result.validated_offset = Some(offset);
@@ -651,6 +800,7 @@ impl OffsetAssessor {
                     sample.failure_reason = Some(reason);
                 }
             }
+            sample.timings = timings.start.map(|_| timings);
             result.assessments.push(sample);
             if result.pass {
                 break;
@@ -671,6 +821,81 @@ impl OffsetAssessor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn arns_timings_follow_selected_response_and_failed_stage() -> Result<()> {
+        use axum::{Router, routing::get};
+        let router = Router::new()
+            .route("/", get(|| async { vec![0u8; 200] }))
+            .route("/short", get(|| async { "short" }))
+            .route("/missing", get(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = client()?;
+        let large = Some(MIB as u64 + 1);
+        for (path, length, stage) in [
+            ("/", None, "GET"),
+            ("/", large, "HEAD"),
+            ("/missing", None, "HEAD"),
+        ] {
+            let mut probe = ArnsProbe::default();
+            resolve_url(&client, endpoint.join(path)?, &[0; 32], length, &mut probe).await?;
+            let timings = probe.into_timings().unwrap();
+            assert_eq!(timings.stage.as_deref(), Some(stage));
+            assert!(timings.start.unwrap() <= timings.response.unwrap());
+            assert!(timings.response.unwrap() <= timings.end.unwrap());
+            assert!(
+                (timings.first_byte.unwrap() + timings.download.unwrap() - timings.total.unwrap())
+                    .abs()
+                    < 0.002
+            );
+            let json = serde_json::to_value(timings)?;
+            for key in ["wait", "dns", "tcp", "tls", "request"] {
+                assert!(json.get(key).is_none());
+            }
+        }
+        let mut probe = ArnsProbe::default();
+        let error = resolve_url(
+            &client,
+            endpoint.join("/short?token=secret")?,
+            &[0; 32],
+            large,
+            &mut probe,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            probe.failure("reference", &error),
+            "reference GET range 1: expected 200 bytes, received 5"
+        );
+        assert!(probe.timings.total.is_some());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_send_has_elapsed_time_without_response_or_url() -> Result<()> {
+        let mut probe = ArnsProbe {
+            stage: "HEAD".into(),
+            ..Default::default()
+        };
+        let builder = client()?.head("ftp://user:pass@example.invalid/private?token=secret");
+        let error = arns_request(builder, 0, false, &mut probe.timings)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            probe.failure("observed", &error),
+            "observed HEAD: request failed"
+        );
+        assert!(probe.timings.total.is_some());
+        assert_eq!(probe.timings.response, None);
+        assert_eq!(probe.timings.first_byte, None);
+        assert_eq!(probe.timings.download, None);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn arns_accepts_slow_response_on_first_attempt() -> Result<()> {
@@ -694,7 +919,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        let probe = arns_request(client()?.get(endpoint), MIB, true);
+        let mut timings = Timings::default();
+        let probe = arns_request(client()?.get(endpoint), MIB, true, &mut timings);
         tokio::pin!(probe);
         tokio::select! {
             _ = started.notified() => (),
@@ -765,7 +991,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        let response = arns_request(client()?.get(endpoint), MIB, true).await?;
+        let mut timings = Timings::default();
+        let response = arns_request(client()?.get(endpoint), MIB, true, &mut timings).await?;
+        assert_eq!(timings.attempts, Some(2));
         assert_eq!(response.status, StatusCode::NOT_FOUND);
         server.abort();
         Ok(())
