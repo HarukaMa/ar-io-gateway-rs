@@ -94,14 +94,9 @@ pub struct ServerConfig {
     arns_root_hosts: Vec<RootHost>,
     apex_tx_id: Option<String>,
     apex_max_age: u64,
-    solana_rpc_url: Url,
+    arns: ArnsResolver,
     core_program_id: String,
     gar_program_id: String,
-    arns_program_id: String,
-    ant_program_id: String,
-    arns_cache: Arc<Mutex<ArnsCache>>,
-    arns_flights:
-        crate::shared::Flights<String, Result<Option<Arc<Resolution>>, super::RetrievalFailure>>,
     max_concurrent_requests: usize,
     bundler_urls: Vec<String>,
     owned_wallets: HashSet<[u8; 32]>,
@@ -199,13 +194,7 @@ impl ServerConfig {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let solana_rpc_url = Url::parse(solana_rpc_url).context("invalid SOLANA_RPC_URL")?;
-        ensure!(
-            matches!(solana_rpc_url.scheme(), "http" | "https"),
-            "SOLANA_RPC_URL must use HTTP or HTTPS"
-        );
-        decode_pubkey(arns_program_id, "ArNS program ID")?;
-        decode_pubkey(ant_program_id, "ANT program ID")?;
+        let arns = ArnsResolver::new(solana_rpc_url, arns_program_id, ant_program_id)?;
         ensure!(
             max_concurrent_requests > 0,
             "AR_IO_MAX_CONCURRENT_REQUESTS must be positive"
@@ -216,13 +205,9 @@ impl ServerConfig {
             arns_root_hosts,
             apex_tx_id: None,
             apex_max_age: 3600,
-            solana_rpc_url,
+            arns,
             core_program_id: "73YoECm6NKXpVRoe5f1Q9BcP5DJGPFUjnFy6AxBE5Nvh".to_owned(),
             gar_program_id: "89fNiiwgpFSPHKuqfNUkgYTYjtAJAhyqHjXmgXeppGpf".to_owned(),
-            arns_program_id: arns_program_id.to_owned(),
-            ant_program_id: ant_program_id.to_owned(),
-            arns_cache: Default::default(),
-            arns_flights: Default::default(),
             max_concurrent_requests,
             bundler_urls: vec!["https://turbo.ardrive.io/".to_owned()],
             owned_wallets: HashSet::new(),
@@ -444,13 +429,22 @@ struct AppState {
     indexing_status: Mutex<serde_json::Value>,
 }
 
+pub(crate) struct ArnsResolver {
+    solana_rpc_url: Url,
+    arns_program_id: String,
+    ant_program_id: String,
+    arns_cache: Arc<Mutex<ArnsCache>>,
+    arns_flights:
+        crate::shared::Flights<String, Result<Option<Arc<Resolution>>, super::RetrievalFailure>>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Resolution {
     name: String,
     basename: String,
     record: String,
     pub(crate) resolved_id: String,
-    ttl: u32,
+    pub(crate) ttl: u32,
     ant_id: String,
     pub(crate) limit: u16,
     pub(crate) index: usize,
@@ -654,7 +648,7 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
                 .gateway
                 .peers
                 .refresh_gateways(
-                    &gateway_state.config.solana_rpc_url,
+                    &gateway_state.config.arns.solana_rpc_url,
                     &gateway_state.config.gar_program_id,
                     &gateway_state.config.owned_wallets,
                 )
@@ -940,8 +934,8 @@ fn info_response(state: &AppState, identity: RequestIdentity) -> Response {
         "programIds": {
             "core": state.config.core_program_id,
             "gar": state.config.gar_program_id,
-            "arns": state.config.arns_program_id,
-            "ant": state.config.ant_program_id,
+            "arns": state.config.arns.arns_program_id,
+            "ant": state.config.arns.ant_program_id,
         },
         "ans104UnbundleFilter": unbundle_filter,
         "ans104IndexFilter": index_filter,
@@ -1682,7 +1676,7 @@ async fn serve_resolver(State(state): State<Arc<AppState>>, Path(name): Path<Str
         ("x-arns-ttl-seconds", &resolution.ttl.to_string()),
         (
             "x-arns-ant-program-id",
-            state.config.ant_program_id.as_str(),
+            state.config.arns.ant_program_id.as_str(),
         ),
         ("x-arns-ant-id", resolution.ant_id.as_str()),
         ("x-arns-resolved-at", &resolution.resolved_at.to_string()),
@@ -2460,7 +2454,7 @@ async fn serve_arns_path(
         ("x-arns-ttl-seconds", &resolution.ttl.to_string()),
         (
             "x-arns-ant-program-id",
-            state.config.ant_program_id.as_str(),
+            state.config.arns.ant_program_id.as_str(),
         ),
         ("x-arns-ant-id", resolution.ant_id.as_str()),
         ("x-arns-resolved-at", &resolution.resolved_at.to_string()),
@@ -2552,6 +2546,27 @@ async fn retrieve_response(
         );
     }
     response
+}
+
+pub(crate) async fn verified_arns_root(gateway: &Gateway, id: &str) -> Result<VerifiedData> {
+    async fn retrieve(gateway: &Gateway, id: &str) -> Result<VerifiedData> {
+        gateway.ensure_allowed(id, None).await?;
+        let data = gateway.retrieve(id).await?;
+        gateway
+            .ensure_allowed(id, Some(data.etag.trim_matches('"')))
+            .await?;
+        Ok(data)
+    }
+
+    let root = retrieve(gateway, id).await?;
+    if !is_manifest_content_type(&root.content_type) {
+        return Ok(root);
+    }
+    let target = resolve_manifest_content(gateway, &root, "")
+        .await?
+        .context("manifest root not found")?;
+    drop(root);
+    retrieve(gateway, &target.id).await
 }
 
 pub(crate) fn is_manifest_content_type(value: &str) -> bool {
@@ -2799,9 +2814,51 @@ fn redirect_content_type(headers: &HeaderMap) -> Option<&'static str> {
     selected.map(|(_, offer)| offer)
 }
 
+impl ArnsResolver {
+    pub(crate) fn new(rpc_url: &str, arns_program: &str, ant_program: &str) -> Result<Self> {
+        let solana_rpc_url = Url::parse(rpc_url).context("invalid SOLANA_RPC_URL")?;
+        ensure!(
+            matches!(solana_rpc_url.scheme(), "http" | "https"),
+            "SOLANA_RPC_URL must use HTTP or HTTPS"
+        );
+        decode_pubkey(arns_program, "ArNS program ID")?;
+        decode_pubkey(ant_program, "ANT program ID")?;
+        Ok(Self {
+            solana_rpc_url,
+            arns_program_id: arns_program.to_owned(),
+            ant_program_id: ant_program.to_owned(),
+            arns_cache: Default::default(),
+            arns_flights: Default::default(),
+        })
+    }
+
+    pub(crate) async fn resolve(
+        &self,
+        gateway: &Gateway,
+        name: String,
+    ) -> Result<Option<Arc<Resolution>>> {
+        let resolution = resolve_arns_cached(gateway, self, name).await?;
+        if let Some(record) = &resolution {
+            ensure!(
+                record.index <= usize::from(record.limit),
+                "ArNS undername exceeds record limit"
+            );
+        }
+        Ok(resolution)
+    }
+}
+
 pub(crate) async fn resolve_arns(
     gateway: &Gateway,
     config: &ServerConfig,
+    name: String,
+) -> Result<Option<Arc<Resolution>>> {
+    resolve_arns_cached(gateway, &config.arns, name).await
+}
+
+async fn resolve_arns_cached(
+    gateway: &Gateway,
+    config: &ArnsResolver,
     name: String,
 ) -> Result<Option<Arc<Resolution>>> {
     if let Some(resolution) = config.arns_cache.lock().get(&name) {
@@ -4976,19 +5033,30 @@ mod tests {
             8,
         )
         .unwrap();
+        assert!(
+            config
+                .arns
+                .resolve(&gateway, "Lolcchekc".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
         let (first, second) = tokio::join!(
             resolve_arns(&gateway, &config, "lolcchekc".into()),
-            resolve_arns(&gateway, &config, "lolcchekc".into()),
+            config.arns.resolve(&gateway, "lolcchekc".into()),
         );
         let first = first.unwrap().unwrap();
         assert!(Arc::ptr_eq(&first, &second.unwrap().unwrap()));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         let target = URL_SAFE_NO_PAD.encode([9; 32]);
         ant.lock()[49..92].copy_from_slice(target.as_bytes());
-        let hit = resolve_arns(&gateway, &config, "lolcchekc".into())
+        let hit = config
+            .arns
+            .resolve(&gateway, "lolcchekc".into())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(hit.ttl, 10);
         assert_eq!(hit.resolved_id, first.resolved_id);
         assert_eq!(hit.resolved_at, first.resolved_at);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -5526,6 +5594,47 @@ mod tests {
             etag: format!("\"{}\"", URL_SAFE_NO_PAD.encode(digest)),
             sha256: super::super::hex(&digest),
             indexing_root: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_arns_root_requires_verified_content_and_manifest_targets() {
+        let gateway = Gateway::new(stream_limits()).unwrap();
+        let direct = response_fixture(b"home");
+        let id = direct.id.clone();
+        gateway.cache.lock().unwrap().insert(direct, 8, 4096);
+        let home = verified_arns_root(&gateway, &id).await.unwrap();
+        assert_eq!(home.bytes.read_all(4).await.unwrap().as_ref(), b"home");
+
+        let missing = URL_SAFE_NO_PAD.encode([9; 32]);
+        gateway.not_found.lock().unwrap().insert(
+            missing.clone(),
+            (Instant::now() + Duration::from_secs(60), true),
+        );
+        let manifest = |key: u8, field: &str, target: &str| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "manifest": "arweave/paths", "version": "0.2.0",
+                (field): {"id": target}, "paths": {}
+            }))
+            .unwrap();
+            let mut data = response_fixture(&bytes);
+            let root = URL_SAFE_NO_PAD.encode([key; 32]);
+            data.id = root.clone();
+            data.content_type = MANIFEST_CONTENT_TYPE.to_owned();
+            gateway.cache.lock().unwrap().insert(data, 8, 4096);
+            root
+        };
+        for root in [manifest(1, "index", &id), manifest(2, "fallback", &id)] {
+            let target = verified_arns_root(&gateway, &root).await.unwrap();
+            assert_eq!(target.id, id);
+            assert_eq!(target.etag, home.etag);
+        }
+        let invalid = manifest(3, "index", "bad");
+        assert!(verified_arns_root(&gateway, &invalid).await.is_err());
+        let unavailable = manifest(4, "index", &missing);
+        for root in [missing, unavailable] {
+            let result = verified_arns_root(&gateway, &root).await;
+            assert!(result.is_err_and(|error| error.is::<crate::ContentNotFound>()));
         }
     }
 

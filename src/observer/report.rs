@@ -45,6 +45,8 @@ pub struct GatewayRound {
     pub ownership_pass: bool,
     pub arns_pass: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub arns_inconclusive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_pass: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_inconclusive: Option<bool>,
@@ -85,6 +87,8 @@ pub struct GatewayArnsAssessments {
     pub prescribed_names: BTreeMap<String, ArnsNameAssessment>,
     pub chosen_names: BTreeMap<String, ArnsNameAssessment>,
     pub pass: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inconclusive: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -106,6 +110,8 @@ pub struct ArnsNameAssessment {
     pub timings: Option<Timings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_timings: Option<Timings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inconclusive: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -202,13 +208,14 @@ impl GatewayRound {
             pass: observation.pass,
             ownership_pass: observation.ownership_assessment.pass,
             arns_pass: arns.pass,
+            arns_inconclusive: arns.inconclusive,
             offset_pass: offsets.map(|o| o.pass),
             offset_inconclusive: offsets.and_then(|o| o.inconclusive),
             ..Default::default()
         };
         for (name, probe) in arns.prescribed_names.iter().chain(&arns.chosen_names) {
             round.assessed_at = round.assessed_at.max(Some(probe.assessed_at));
-            if !probe.pass {
+            if !probe.pass && probe.inconclusive != Some(true) {
                 round.failed_names.insert(
                     name.clone(),
                     FailedName {

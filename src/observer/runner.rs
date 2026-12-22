@@ -112,7 +112,6 @@ pub struct ObserverConfig {
     identities: Vec<Identity>,
     pub rpc: Url,
     pub arweave: Url,
-    pub references: Vec<String>,
     pub gateway_assessment_concurrency: usize,
 }
 
@@ -164,22 +163,12 @@ impl ObserverConfig {
             (1..=128).contains(&gateway_assessment_concurrency),
             "GATEWAY_ASSESSMENT_CONCURRENCY must be 1..128"
         );
-        let references: Vec<_> = env::var("REFERENCE_GATEWAY_HOSTS")
-            .or_else(|_| env::var("REFERENCE_GATEWAY_HOST"))
-            .unwrap_or_else(|_| "turbo-gateway.com,ar-io.net".into())
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        ensure!(!references.is_empty(), "no reference gateways");
         Ok(Self {
             once,
             listen: listen.parse()?,
             data_dir: data_dir.into(),
             identities,
             live,
-            references,
             gateway_assessment_concurrency,
             rpc: env::var("SOLANA_RPC_URL")
                 .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".into())
@@ -654,7 +643,7 @@ impl ContinuousObserver {
                 entropy,
                 assessor: GatewayAssessor::new(
                     self.client.clone(),
-                    shared.config.references.clone(),
+                    &shared.config.rpc,
                     shared.config.arweave.clone(),
                     entropy,
                 )?,
@@ -869,7 +858,6 @@ mod tests {
             identities,
             rpc: url.clone(),
             arweave: url,
-            references: vec!["ref.test".into()],
             gateway_assessment_concurrency: 2,
         }
     }

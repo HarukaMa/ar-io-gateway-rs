@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,13 +14,25 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::time::timeout;
+use tokio::{
+    sync::{OnceCell, Semaphore},
+    time::timeout,
+};
 
-use super::{now_ms, report::*, scheduler::random_sequence, solana::is_valid_arns_hostname};
+use super::{
+    now_ms,
+    report::*,
+    scheduler::random_sequence,
+    solana::{ARIO_ANT_PROGRAM_ID, ARIO_ARNS_PROGRAM_ID, is_valid_arns_hostname},
+};
+use crate::{
+    Config, Gateway,
+    content::Content,
+    server::{ArnsResolver, verified_arns_root},
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const ARNS_TIMEOUT: Duration = Duration::from_secs(30);
-const REFERENCE_TTL: Duration = Duration::from_secs(300);
 const MIB: usize = 1 << 20;
 const NAME_PASS_THRESHOLD: f64 = 0.8;
 
@@ -201,7 +213,6 @@ struct Resolution {
     content_type: Option<String>,
     length: Option<u64>,
     digest: Option<String>,
-    range_entropy: Option<[u8; 32]>,
 }
 
 impl Resolution {
@@ -228,7 +239,6 @@ impl Resolution {
                 header("content-length").and_then(|s| s.parse().ok())
             },
             digest: None,
-            range_entropy: None,
         })
     }
 }
@@ -305,6 +315,12 @@ async fn resolve(
     resolve_url(client, url, entropy, reference_length, probe).await
 }
 
+fn sample_offsets(entropy: &[u8; 32], length: u64) -> impl Iterator<Item = u64> {
+    random_sequence(entropy)
+        .take(5)
+        .map(move |r| (r * (length - 200) as f64) as u64)
+}
+
 async fn resolve_url(
     client: &Client,
     url: Url,
@@ -329,13 +345,11 @@ async fn resolve_url(
     let mut hash = Sha256::new();
     let length = reference_length.or(result.length).unwrap_or_default();
     if length > MIB as u64 {
-        result.range_entropy = Some(*entropy);
         // Node uses HEAD timings when the digest comes from ranges.
         let head_probe = std::mem::take(probe);
-        for (index, r) in random_sequence(entropy).take(5).enumerate() {
+        for (index, start) in sample_offsets(entropy, length).enumerate() {
             probe.stage = format!("GET range {}", index + 1);
             probe.status = None;
-            let start = (r * (length - 200) as f64) as u64;
             let end = start.checked_add(199).context("range overflow")?;
             let part = arns_request(
                 get().header(RANGE, format!("bytes={start}-{end}")),
@@ -402,96 +416,119 @@ fn compare(reference: Resolution, observed: Resolution) -> ArnsNameAssessment {
     }
 }
 
-fn names_pass<'a>(names: impl Iterator<Item = &'a ArnsNameAssessment>) -> bool {
-    let (passed, total) = names.fold((0usize, 0usize), |(p, n), a| {
-        (p + usize::from(a.pass), n + 1)
-    });
-    total != 0 && passed as f64 / total as f64 >= NAME_PASS_THRESHOLD
+fn names_pass<'a>(names: impl Iterator<Item = &'a ArnsNameAssessment>) -> Option<bool> {
+    let (passed, total) = names
+        .filter(|a| a.inconclusive != Some(true))
+        .fold((0usize, 0usize), |(p, n), a| {
+            (p + usize::from(a.pass), n + 1)
+        });
+    (total != 0).then(|| passed as f64 / total as f64 >= NAME_PASS_THRESHOLD)
 }
 
-fn excluded(host: &str, exclude_fqdns: &[&str]) -> bool {
-    exclude_fqdns.iter().any(|h| {
-        h.trim_end_matches('.')
-            .eq_ignore_ascii_case(host.trim_end_matches('.'))
-    })
+fn reference_gateway(arweave: &Url) -> Result<Gateway> {
+    let mut config = Config::retrieval_from_env(arweave.as_str())?;
+    if let Ok(url) = std::env::var("ARWEAVE_GRAPHQL_URL") {
+        let endpoint = Url::parse(&url)?.join("/graphql")?.to_string();
+        if !config.graphql_sources.contains(&endpoint)
+            && config.graphql_sources.len() < crate::MAX_GRAPHQL_SOURCES
+        {
+            config.graphql_sources.push(endpoint);
+        }
+    }
+    config.cache_max_entries = 256;
+    config.cache_max_bytes = 64 * MIB;
+    config.max_memory_data_size = config.max_memory_data_size.min(8 * MIB);
+    config.max_spool_bytes = config.max_spool_bytes.min(512 * MIB);
+    config.retrieval_timeout = ARNS_TIMEOUT;
+    Gateway::new(config)
 }
+
+async fn verified_digest(bytes: &Content, entropy: &[u8; 32]) -> Result<String> {
+    let mut hash = Sha256::new();
+    if bytes.len() > MIB {
+        for start in sample_offsets(entropy, bytes.len() as u64) {
+            hash.update(bytes.read_at(start as usize, 200).await?);
+        }
+    } else {
+        hash.update(bytes.read_all(MIB).await?);
+    }
+    Ok(URL_SAFE_NO_PAD.encode(hash.finalize()))
+}
+
+type DigestKey = (String, Option<[u8; 32]>);
 
 pub struct GatewayAssessor {
     client: Client,
-    references: Vec<String>,
-    cache: Mutex<HashMap<(String, String), (Instant, Resolution)>>,
+    resolver: ArnsResolver,
+    gateway: Gateway,
+    permits: Semaphore,
+    digests: Mutex<HashMap<DigestKey, Arc<OnceCell<String>>>>,
     offsets: OffsetAssessor,
 }
 
 impl GatewayAssessor {
-    pub fn new(
-        client: Client,
-        references: Vec<String>,
-        arweave: Url,
-        shared: [u8; 32],
-    ) -> Result<Self> {
-        for host in &references {
-            gateway_url(host, "")?;
-        }
+    pub fn new(client: Client, rpc: &Url, arweave: Url, shared: [u8; 32]) -> Result<Self> {
+        let gateway = reference_gateway(&arweave)
+            .map_err(|_| anyhow::anyhow!("invalid Arweave reference configuration"))?;
+        let resolver = ArnsResolver::new(
+            rpc.as_str(),
+            &ARIO_ARNS_PROGRAM_ID.to_string(),
+            &ARIO_ANT_PROGRAM_ID.to_string(),
+        )?;
         let chain = ChainSource::new(client.clone(), arweave)?;
         Ok(Self {
             client,
-            references,
-            cache: Mutex::default(),
+            resolver,
+            gateway,
+            permits: Semaphore::new(8),
+            digests: Mutex::default(),
             offsets: OffsetAssessor { chain, shared },
         })
     }
 
-    async fn reference(
-        &self,
-        name: &str,
-        exclude_fqdns: &[&str],
-        entropy: &[u8; 32],
-        probe: &mut ArnsProbe,
-    ) -> Result<Resolution> {
-        let mut last_error = anyhow::anyhow!("No independent reference resolution available");
-        for host in &self.references {
-            if excluded(host, exclude_fqdns) {
-                continue;
+    async fn reference(&self, name: &str, entropy: &[u8; 32]) -> Result<Resolution, &'static str> {
+        timeout(ARNS_TIMEOUT, async {
+            let _permit = self.permits.acquire().await.unwrap();
+            let record = self
+                .resolver
+                .resolve(&self.gateway, name.to_owned())
+                .await
+                .map_err(|_| "Solana ArNS/ANT resolution failed")?
+                .ok_or("name or ANT record not found")?;
+            // Gateway coalesces retrievals and rechecks canonical anchors even on cache hits.
+            let data = Box::pin(verified_arns_root(&self.gateway, &record.resolved_id))
+                .await
+                .map_err(|_| "verified Arweave content or manifest target unavailable")?;
+            let digest = self
+                .digest(&data.id, &data.bytes, entropy)
+                .await
+                .map_err(|_| "verified content read failed")?;
+            Ok(Resolution {
+                status: 200,
+                id: Some(record.resolved_id.clone()),
+                ttl: Some(record.ttl.to_string()),
+                content_type: Some(crate::response_content_type(data.content_type)),
+                length: Some(data.content_length as u64),
+                digest: Some(digest),
+            })
+        })
+        .await
+        .map_err(|_| "on-chain lookup timed out")?
+    }
+
+    async fn digest(&self, id: &str, bytes: &Content, entropy: &[u8; 32]) -> Result<String> {
+        // Only immutable body hashes are shared across names and TTL changes.
+        let key = (id.to_owned(), (bytes.len() > MIB).then_some(*entropy));
+        let cell = {
+            let mut cache = self.digests.lock().unwrap();
+            if cache.len() >= 256 && !cache.contains_key(&key) {
+                cache.retain(|_, cell| Arc::strong_count(cell) > 1);
             }
-            let key = (name.to_owned(), host.clone());
-            if let Some((_, result)) = self
-                .cache
-                .lock()
-                .unwrap()
-                .get(&key)
-                // Only whole-body digests are interchangeable across identity seeds.
-                .filter(|(at, result)| {
-                    at.elapsed() < REFERENCE_TTL
-                        && result
-                            .range_entropy
-                            .as_ref()
-                            .is_none_or(|seed| seed == entropy)
-                })
-            {
-                *probe = ArnsProbe::default();
-                return Ok(result.clone());
-            }
-            *probe = ArnsProbe::default();
-            match resolve(&self.client, host, name, entropy, None, probe).await {
-                Err(error) => last_error = error,
-                Ok(result) => {
-                    if result.status != 404 && (result.id.is_none() || result.ttl.is_none()) {
-                        last_error = anyhow::anyhow!("missing ArNS id or TTL header");
-                        continue;
-                    }
-                    let mut cache = self.cache.lock().unwrap();
-                    if cache.len() >= 256 {
-                        cache.retain(|_, (at, _)| at.elapsed() < REFERENCE_TTL);
-                    }
-                    if cache.len() < 256 {
-                        cache.insert(key, (Instant::now(), result.clone()));
-                    }
-                    return Ok(result);
-                }
-            }
-        }
-        Err(last_error)
+            cache.entry(key).or_default().clone()
+        };
+        cell.get_or_try_init(|| verified_digest(bytes, entropy))
+            .await
+            .cloned()
     }
 
     async fn names(
@@ -507,16 +544,12 @@ impl GatewayAssessor {
             .collect();
         stream::iter(valid)
             .map(|name| async move {
-                let mut reference_probe = ArnsProbe::default();
                 let mut observed_probe = ArnsProbe::default();
-                let mut assessment = match self
-                    .reference(&name, &[host], entropy, &mut reference_probe)
-                    .await
-                {
-                    Err(error) => ArnsNameAssessment {
+                let mut assessment = match self.reference(&name, entropy).await {
+                    Err(reason) => ArnsNameAssessment {
                         assessed_at: now_ms() as u64 / 1000,
-                        expected_status_code: reference_probe.status,
-                        failure_reason: Some(reference_probe.failure("reference", &error)),
+                        inconclusive: Some(true),
+                        failure_reason: Some(format!("reference unavailable: {reason}")),
                         ..Default::default()
                     },
                     Ok(reference) => match resolve(
@@ -542,7 +575,6 @@ impl GatewayAssessor {
                     },
                 };
                 assessment.timings = observed_probe.into_timings();
-                assessment.reference_timings = reference_probe.into_timings();
                 (name, assessment)
             })
             .buffer_unordered(5)
@@ -564,13 +596,15 @@ impl GatewayAssessor {
             self.names(host, chosen, entropy),
             self.offsets.assess(host)
         );
+        let verdict = names_pass(prescribed_names.values().chain(chosen_names.values()));
         let arns_assessments = GatewayArnsAssessments {
-            pass: names_pass(prescribed_names.values().chain(chosen_names.values())),
+            pass: verdict == Some(true),
+            inconclusive: verdict.is_none().then_some(true),
             prescribed_names,
             chosen_names,
         };
         let pass = ownership_assessment.pass
-            && arns_assessments.pass
+            && verdict != Some(false)
             && (offsets.pass || offsets.inconclusive == Some(true));
         GatewayAssessment {
             ownership_assessment,
@@ -1068,10 +1102,188 @@ mod tests {
         assert!(!ownership(&expected, Ok(json!({}))).pass);
     }
 
+    #[tokio::test]
+    async fn self_observation_uses_live_ant_ttl_and_verified_bytes() -> Result<()> {
+        use super::super::solana::{ARNS_RECORD, arns_record_pda, pda};
+        use axum::{Json, Router, routing::post};
+        use base64::engine::general_purpose::STANDARD;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let id = URL_SAFE_NO_PAD.encode([7; 32]);
+        let mint = [3; 32];
+        let hash = Sha256::digest(b"self").into();
+        let (name_address, name_bump) = arns_record_pda(&ARIO_ARNS_PROGRAM_ID, &hash)?;
+        let (ant_address, ant_bump) = pda(
+            &ARIO_ANT_PROGRAM_ID,
+            &[b"ant_record", &mint, &Sha256::digest(b"@")],
+        )?;
+        let mut name = ARNS_RECORD.to_vec();
+        name.extend(hash);
+        name.extend([0; 32]);
+        name.extend(mint);
+        name.push(1);
+        name.extend([0; 19]);
+        name.extend([name_bump, 4, 0, 0, 0]);
+        name.extend(b"self");
+        name.extend([1, 0, 0]);
+        let mut ant = vec![225, 94, 70, 240, 82, 45, 135, 81];
+        ant.extend(mint);
+        ant.extend([1, 0, 0, 0, b'@', 43, 0, 0, 0]);
+        ant.extend(id.as_bytes());
+        ant.push(0);
+        let ttl = Arc::new(AtomicU32::new(0));
+        let current = ttl.clone();
+        let rpc = Router::new().route("/", post(move |Json(req): Json<Value>| {
+            let account = |data: &[u8], owner: String| json!({
+                "owner":owner, "executable":false, "space":data.len(), "data":[STANDARD.encode(data), "base64"]
+            });
+            let value = if req["params"][0] == name_address.to_string() {
+                account(&name, ARIO_ARNS_PROGRAM_ID.to_string())
+            } else if req["params"][0] == ant_address.to_string() {
+                let mut data = ant.clone();
+                data.extend(current.load(Ordering::Relaxed).to_le_bytes());
+                data.extend([0; 34]);
+                data.extend([ant_bump, 1, 0, 0]);
+                account(&data, ARIO_ANT_PROGRAM_ID.to_string())
+            } else {
+                Value::Null
+            };
+            async move { Json(json!({"jsonrpc":"2.0", "id":1, "result":{"value":value}})) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Url::parse(&format!("http://{}/?token=secret", listener.local_addr()?))?;
+        let server = tokio::spawn(async move { axum::serve(listener, rpc).await });
+        let assessor = GatewayAssessor::new(client()?, &endpoint, endpoint.clone(), [0; 32])?;
+        let mut data = crate::VerifiedData {
+            bytes: b"hello".to_vec().into(),
+            content_length: 5,
+            content_type: "text/plain".into(),
+            content_encoding: None,
+            id: id.clone(),
+            block_height: 1,
+            block_hash: None,
+            stable_anchor: false,
+            cache_hit: false,
+            etag: String::new(),
+            sha256: String::new(),
+            indexing_root: None,
+        };
+        assessor
+            .gateway
+            .cache
+            .lock()
+            .unwrap()
+            .insert(data.clone(), 1, MIB);
+        let failed = assessor
+            .names("self.test", &["self".into()], &[0; 32])
+            .await;
+        assert_eq!(failed["self"].inconclusive, Some(true));
+        assert_eq!(
+            failed["self"].failure_reason.as_deref(),
+            Some("reference unavailable: verified Arweave content or manifest target unavailable")
+        );
+        assert!(assessor.digests.lock().unwrap().is_empty());
+        data.stable_anchor = true;
+        assessor.gateway.cache.lock().unwrap().insert(data, 1, MIB);
+        let first = assessor.reference("self", &[0; 32]).await.unwrap();
+        assert_eq!(first.id, Some(id));
+        assert_eq!(first.ttl.as_deref(), Some("0"));
+        assert_eq!(
+            first.content_type.as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            first.digest,
+            Some(URL_SAFE_NO_PAD.encode(Sha256::digest(b"hello")))
+        );
+        ttl.store(42, Ordering::Relaxed);
+        let next = assessor.reference("self", &[1; 32]).await.unwrap();
+        assert_eq!(next.ttl.as_deref(), Some("42"));
+        assert_eq!(assessor.digests.lock().unwrap().len(), 1);
+        assert_eq!(
+            compare(next, first).failure_reason.as_deref(),
+            Some("ttlSeconds mismatch")
+        );
+        let names = assessor
+            .names("self.test", &["missing".into()], &[0; 32])
+            .await;
+        let missing = &names["missing"];
+        assert_eq!(missing.inconclusive, Some(true));
+        assert_eq!(
+            missing.failure_reason.as_deref(),
+            Some("reference unavailable: name or ANT record not found")
+        );
+        assert!(missing.timings.is_none());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reference_deadline_includes_waiting_for_capacity() -> Result<()> {
+        let url = Url::parse("http://127.0.0.1:1")?;
+        let assessor = GatewayAssessor::new(client()?, &url, url.clone(), [0; 32])?;
+        let _all = assessor
+            .permits
+            .acquire_many(assessor.permits.available_permits() as u32)
+            .await?;
+        let start = tokio::time::Instant::now();
+        let result = assessor.reference("example", &[0; 32]).await;
+        assert_eq!(result.err(), Some("on-chain lookup timed out"));
+        assert_eq!(start.elapsed(), ARNS_TIMEOUT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whole_body_boundary_and_entropy_specific_ranges_match_http() -> Result<()> {
+        use axum::{Router, routing::get};
+        let bytes: Vec<_> = (0..=MIB).map(|n| (n % 251) as u8).collect();
+        let data = Content::from(bytes.clone());
+        let small = data.slice(0..MIB)?;
+        assert_eq!(
+            verified_digest(&small, &[0; 32]).await?,
+            URL_SAFE_NO_PAD.encode(Sha256::digest(&bytes[..MIB]))
+        );
+        let router = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let range = headers.get(RANGE).map(|header| {
+                    let (start, end) = header
+                        .to_str()
+                        .unwrap()
+                        .strip_prefix("bytes=")
+                        .unwrap()
+                        .split_once('-')
+                        .unwrap();
+                    bytes[start.parse::<usize>().unwrap()..=end.parse::<usize>().unwrap()].to_vec()
+                });
+                async move { range.unwrap_or_default() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let assessor = GatewayAssessor::new(client()?, &url, url.clone(), [0; 32])?;
+        for entropy in [[0; 32], [1; 32]] {
+            let observed = resolve_url(
+                &assessor.client,
+                url.clone(),
+                &entropy,
+                Some(data.len() as u64),
+                &mut ArnsProbe::default(),
+            )
+            .await?;
+            assert_eq!(
+                observed.digest,
+                Some(assessor.digest("id", &data, &entropy).await?)
+            );
+        }
+        assert_eq!(assessor.digests.lock().unwrap().len(), 2);
+        server.abort();
+        Ok(())
+    }
+
     #[test]
     fn independent_reference_and_four_field_vote() {
-        assert!(excluded("A.test", &["a.test."]));
-        assert!(!excluded("b.test", &["a.test"]));
         assert!(gateway_url("x@example.com", "").is_err());
         let r = Resolution {
             status: 200,
@@ -1094,9 +1306,20 @@ mod tests {
                 "resolvedId mismatch, ttlSeconds mismatch, contentType mismatch, dataHashDigest mismatch"
             )
         );
-        assert!(names_pass([&good, &good, &good, &good, &bad].into_iter()));
-        assert!(!names_pass([&good, &good, &good, &bad].into_iter()));
-        assert!(!names_pass(std::iter::empty()));
+        let unavailable = ArnsNameAssessment {
+            inconclusive: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            names_pass([&good, &good, &good, &good, &bad, &unavailable].into_iter()),
+            Some(true)
+        );
+        assert_eq!(
+            names_pass([&good, &good, &good, &bad, &unavailable].into_iter()),
+            Some(false)
+        );
+        assert_eq!(names_pass([&unavailable].into_iter()), None);
+        assert_eq!(names_pass(std::iter::empty()), None);
     }
 
     #[test]

@@ -177,11 +177,9 @@ impl Config {
         })
     }
 
-    pub fn from_env() -> Result<Self> {
+    fn retrieval_from_env(trusted_node: &str) -> Result<Self> {
         use std::env;
 
-        let trusted_node =
-            env::var("ARWEAVE_NODE_URL").unwrap_or_else(|_| "http://127.0.0.1:1984".to_owned());
         let archive =
             env::var("ARWEAVE_ARCHIVE_URL").unwrap_or_else(|_| "https://arweave.net".to_owned());
         let sources = env::var("ARWEAVE_CHUNK_SOURCES")
@@ -226,6 +224,15 @@ impl Config {
             .unwrap_or_else(|_| config.max_spool_bytes.to_string())
             .parse()
             .context("invalid ARWEAVE_MAX_SPOOL_BYTES")?;
+        Ok(config)
+    }
+
+    pub fn from_env() -> Result<Self> {
+        use std::env;
+
+        let trusted_node =
+            env::var("ARWEAVE_NODE_URL").unwrap_or_else(|_| "http://127.0.0.1:1984".to_owned());
+        let mut config = Self::retrieval_from_env(&trusted_node)?;
         config.index_downloads = env::var("AR_IO_INDEX_DOWNLOADS")
             .unwrap_or_else(|_| config.index_downloads.to_string())
             .parse()
