@@ -2482,11 +2482,13 @@ impl Gateway {
                 let indexed_end = match (&self.block_store, &placement) {
                     (Some(store), Some((block_height, block_hash))) => {
                         diagnostics::check("indexed_transaction_offset", id, async {
-                            let sizes = Box::pin(store.block_transaction_sizes(block_hash)).await?;
                             // Fall back to the archive when the block is only partly indexed.
-                            if sizes.len() != header.txs.len() {
+                            let Some(sizes) = Box::pin(store.block_transaction_sizes(block_hash))
+                                .await?
+                                .filter(|sizes| sizes.len() == header.txs.len())
+                            else {
                                 return Ok(None);
-                            }
+                            };
                             transactions::transaction_end_offset(*block_height, sizes, &item_id)
                         })
                         .await?

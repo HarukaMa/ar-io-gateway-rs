@@ -3214,12 +3214,7 @@ impl BlockStore {
                  JOIN public.block_index_state s ON s.singleton AND b.height>s.start_height
                    AND b.height<=s.imported_through AND b.height<=s.checkpoint_height
                  WHERE public.object_id_prefix(tx.id)=public.object_id_prefix($1)
-                   AND tx.id=$1 AND tx.kind=0 AND tx.metadata_complete AND tx.data_size>0
-                   AND NOT EXISTS (
-                     SELECT 1 FROM public.block_transactions member
-                     JOIN public.objects object ON object.key=member.object_key
-                     WHERE member.block_hash=b.hash AND NOT object.metadata_complete
-                   )",
+                   AND tx.id=$1 AND tx.kind=0 AND tx.metadata_complete AND tx.data_size>0",
                 &[&id],
             )
             .await?
@@ -3231,7 +3226,9 @@ impl BlockStore {
         let hash: Vec<u8> = row.try_get(1)?;
         let previous: u128 = row.try_get::<_, String>(2)?.parse()?;
         let weave: u128 = row.try_get::<_, String>(3)?.parse()?;
-        let sizes = self.block_transaction_sizes(&hash).await?;
+        let Some(sizes) = self.block_transaction_sizes(&hash).await? else {
+            return Ok(None);
+        };
         let block_size = sizes.iter().try_fold(0u128, |sum, (_, _, size)| {
             let size = if height >= super::FORK_2_5_HEIGHT {
                 size.div_ceil(super::MAX_CHUNK_SIZE)
@@ -3263,30 +3260,33 @@ impl BlockStore {
         }))
     }
 
-    /// ID, format, and data size of the block's complete L1 transactions.
+    /// Check completeness while reading sizes, avoiding a second pass over every member.
     pub(crate) async fn block_transaction_sizes(
         &self,
         block_hash: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Option<i16>, u128)>> {
+    ) -> Result<Option<Vec<(Vec<u8>, Option<i16>, u128)>>> {
         let rows = self
             .client
             .query(
-                "SELECT o.id, o.format, o.data_size::text
+                "SELECT o.id, o.format, o.data_size::text, o.kind=0 AND o.metadata_complete
                  FROM public.block_transactions bt
                  JOIN public.objects o ON o.key=bt.object_key
-                 WHERE bt.block_hash=$1 AND o.kind=0 AND o.metadata_complete",
+                 WHERE bt.block_hash=$1",
                 &[&block_hash],
             )
             .await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    row.try_get(0)?,
-                    row.try_get(1)?,
-                    row.try_get::<_, String>(2)?.parse()?,
-                ))
-            })
-            .collect()
+        let mut sizes = Vec::with_capacity(rows.len());
+        for row in rows {
+            if !row.try_get::<_, bool>(3)? {
+                return Ok(None);
+            }
+            sizes.push((
+                row.try_get(0)?,
+                row.try_get(1)?,
+                row.try_get::<_, String>(2)?.parse()?,
+            ));
+        }
+        Ok(Some(sizes))
     }
 
     pub(crate) async fn record_objects(&mut self, objects: &[ObjectMetadata]) -> Result<()> {
@@ -5823,7 +5823,11 @@ mod tests {
             let keys: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
             let expected: Vec<(Vec<u8>, u64)> = rows.iter().map(|row| (row.get(1), height as u64)).collect();
             let original_hash: Vec<u8> = rows[0].get(4);
+            ensure!(store.block_transaction_sizes(&original_hash).await?.is_some(),
+                "complete block lost its offset geometry");
             store.client.execute("UPDATE public.objects SET metadata_complete = false WHERE key = ANY($1)", &[&keys]).await?;
+            ensure!(store.block_transaction_sizes(&original_hash).await?.is_none(),
+                "incomplete members were silently dropped from offset geometry");
             ensure!(store.pending_transactions(height as u64, height as u64, 1, &[]).await? == expected[..1],
                 "pending limit or chronology changed");
             ensure!(store.pending_transactions(height as u64, height as u64, 256, &[]).await? == expected,
