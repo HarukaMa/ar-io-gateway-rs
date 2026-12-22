@@ -177,6 +177,26 @@ impl Resolution {
     }
 }
 
+async fn arns_request(builder: RequestBuilder, cap: usize, prefix_only: bool) -> Result<Response> {
+    for delay_ms in [250, 500] {
+        let attempt = builder.try_clone().context("cannot clone ArNS request")?;
+        let result = request(attempt, cap, prefix_only).await;
+        let retry = match &result {
+            Ok(response) => matches!(response.status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
+            Err(e) => {
+                e.is::<tokio::time::error::Elapsed>()
+                    || e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_timeout() || e.is_connect())
+            }
+        };
+        if !retry {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    request(builder, cap, prefix_only).await
+}
+
 async fn resolve(
     client: &Client,
     host: &str,
@@ -195,7 +215,7 @@ async fn resolve(
         "invalid ArNS label"
     );
     url.set_host(Some(&format!("{name}.{host}")))?;
-    let head = request(
+    let head = arns_request(
         client.head(url.clone()).header(ACCEPT_ENCODING, "identity"),
         0,
         false,
@@ -213,7 +233,7 @@ async fn resolve(
         for r in random_sequence(entropy).take(5) {
             let start = (r * (length - 200) as f64) as u64;
             let end = start.checked_add(199).context("range overflow")?;
-            let part = request(
+            let part = arns_request(
                 get().header(RANGE, format!("bytes={start}-{end}")),
                 200,
                 false,
@@ -229,7 +249,7 @@ async fn resolve(
             hash.update(part.body);
         }
     } else {
-        let response = request(get(), MIB, true).await?;
+        let response = arns_request(get(), MIB, true).await?;
         result = Resolution::from_response(&response)?;
         if result.status == 404 {
             return Ok(result);
@@ -336,6 +356,9 @@ impl GatewayAssessor {
                 return Ok(result.clone());
             }
             if let Ok(result) = resolve(&self.client, host, name, entropy, None).await {
+                if result.status != 404 && (result.id.is_none() || result.ttl.is_none()) {
+                    continue;
+                }
                 let mut cache = self.cache.lock().unwrap();
                 if cache.len() >= 256 {
                     cache.retain(|_, (at, _)| at.elapsed() < REFERENCE_TTL);
@@ -440,7 +463,7 @@ struct Interval {
 
 struct Block {
     size: u64,
-    root: Option<String>,
+    root: String,
 }
 
 pub struct ChainSource {
@@ -472,17 +495,15 @@ impl ChainSource {
 
     async fn block(&self, height: u64) -> Result<Block> {
         let bytes = self
-            .get(&format!("/block/height/{height}"), 8 * MIB)
+            .get(&format!("/block_index2/{height}/{height}"), 99)
             .await?;
-        let block: Value = serde_json::from_slice(&bytes)?;
-        let size = &block["weave_size"];
-        let size = size
-            .as_u64()
-            .or_else(|| size.as_str()?.parse().ok())
-            .context("invalid weave size")?;
+        let [entry]: [_; 1] = crate::decode_block_index(&bytes)?
+            .try_into()
+            .ok()
+            .context("expected one trusted block index entry")?;
         Ok(Block {
-            size,
-            root: block["tx_root"].as_str().map(str::to_owned),
+            size: entry.weave_size.try_into().context("invalid weave size")?,
+            root: entry.tx_root,
         })
     }
 
@@ -526,9 +547,8 @@ impl ChainSource {
         };
         // Mapping is a search hint only. Require both trusted bounds before grading.
         ensure!(prev < offset && offset <= block.size, "unanchored offset");
-        let root = URL_SAFE_NO_PAD.decode(block.root.context("missing tx root")?)?;
         Ok(crate::BlockGeometry {
-            tx_root: root.try_into().ok().context("invalid tx root")?,
+            tx_root: crate::decode_fixed(&block.root, "block tx_root")?,
             block_weave_size: block.size.into(),
             previous_weave_size: prev.into(),
         })
@@ -635,6 +655,68 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn historical_geometry_needs_only_the_trusted_index() -> Result<()> {
+        use axum::{Router, routing::get};
+        let router = Router::new()
+            .route(
+                "/block_index2/0/0",
+                get(|| async {
+                    let mut entry = vec![7; 48];
+                    entry.extend_from_slice(&[0, 1, 42, 0]);
+                    entry
+                }),
+            )
+            .route(
+                "/block_index2/1/1",
+                get(|| async {
+                    let mut entry = vec![8; 48];
+                    entry.extend_from_slice(&[0, 1, 90, 32]);
+                    entry.extend_from_slice(&[9; 32]);
+                    entry
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?).parse()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let chain = ChainSource::new(client()?, endpoint)?;
+        let block = chain.geometry(43, 1).await?;
+        assert_eq!(block.previous_weave_size, 42);
+        assert_eq!(block.block_weave_size, 90);
+        assert_eq!(block.tx_root, [9; 32]);
+        assert!(chain.geometry(42, 1).await.is_err());
+        assert!(chain.geometry(91, 1).await.is_err());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arns_retries_transient_status_and_stops_at_missing() -> Result<()> {
+        use axum::{Router, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let router = Router::new().route(
+            "/",
+            get(move || {
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    match call {
+                        0 => StatusCode::SERVICE_UNAVAILABLE,
+                        1 => StatusCode::NOT_FOUND,
+                        _ => StatusCode::OK,
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let response = arns_request(client()?.get(endpoint), MIB, true).await?;
+        assert_eq!(response.status, StatusCode::NOT_FOUND);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn hung_height_does_not_poison_epoch_or_other_callers() -> Result<()> {
         use axum::{Router, routing::get};
         use std::sync::{
@@ -665,8 +747,12 @@ mod tests {
                 }),
             )
             .route(
-                "/block/height/2000",
-                get(|| async { r#"{"weave_size":"42"}"# }),
+                "/block_index2/2000/2000",
+                get(|| async {
+                    let mut entry = vec![7; 48];
+                    entry.extend_from_slice(&[0, 1, 42, 0]);
+                    entry
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?).parse()?;
