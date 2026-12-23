@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::Semaphore,
     task::{JoinHandle, JoinSet},
     time::{Instant as StreamInstant, MissedTickBehavior, interval, sleep_until},
 };
@@ -50,6 +50,9 @@ use super::{
     profiling::{self, Profile, Stage, measure},
     take,
 };
+
+mod admission;
+use admission::{Admission, RequestClass, RequestPermit};
 
 const ARNS_CONFIG_DISCRIMINATOR: [u8; 8] = [117, 20, 158, 16, 49, 85, 82, 24];
 const ARNS_RECORD_DISCRIMINATOR: [u8; 8] = [53, 158, 42, 125, 7, 132, 104, 188];
@@ -422,8 +425,7 @@ struct AppState {
     gateway: Gateway,
     config: ServerConfig,
     offsets: Option<Arc<OffsetReader>>,
-    request_permits: Arc<Semaphore>,
-    chunk_permits: Arc<Semaphore>,
+    admission: Admission,
     diagnostic_permits: Semaphore,
     started_at: Instant,
     indexing_status: Mutex<serde_json::Value>,
@@ -608,8 +610,7 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
     };
     println!("listening on http://{}", listener.local_addr()?);
     let state = Arc::new(AppState {
-        request_permits: Arc::new(Semaphore::new(config.max_concurrent_requests)),
-        chunk_permits: Arc::new(Semaphore::new((config.max_concurrent_requests / 2).max(1))),
+        admission: Admission::new(config.max_concurrent_requests),
         diagnostic_permits: Semaphore::new(1),
         started_at: Instant::now(),
         indexing_status: Mutex::new(serde_json::Value::Null),
@@ -618,6 +619,8 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
         config,
     });
     let mut refresh_tasks = JoinSet::new();
+    let admission_state = state.clone();
+    refresh_tasks.spawn(async move { admission_state.admission.log_periods().await });
     let node_state = state.clone();
     refresh_tasks.spawn(async move {
         let mut ticks = interval(Duration::from_secs(10 * 60));
@@ -1297,7 +1300,7 @@ async fn serve_index_file(
     if *method == Method::HEAD || length == 0 {
         return builder.body(Body::empty()).unwrap();
     }
-    let permit = match request_permit(&state.request_permits) {
+    let permit = match state.admission.acquire(RequestClass::Other) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -1541,7 +1544,7 @@ async fn serve_bundle_inspection(
             );
         }
     };
-    let _request = match request_permit(&state.request_permits) {
+    let _request = match state.admission.acquire(RequestClass::Other) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -1613,7 +1616,7 @@ async fn serve_diagnostic(
             );
         }
     };
-    let _request = match request_permit(&state.request_permits) {
+    let _request = match state.admission.acquire(RequestClass::Other) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -1648,7 +1651,7 @@ async fn serve_resolver(State(state): State<Arc<AppState>>, Path(name): Path<Str
     if split_arns_name(&name).is_err() {
         return error_response(StatusCode::NOT_FOUND, "Not found");
     }
-    let _permit = match request_permit(&state.request_permits) {
+    let _permit = match state.admission.acquire(RequestClass::Arns) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -1933,7 +1936,7 @@ async fn serve_offsets(State(state): State<Arc<AppState>>, Path(id): Path<String
     let Ok(id) = decode_fixed::<32>(&id, "data ID") else {
         return error_response(StatusCode::BAD_REQUEST, "Must provide a valid data ID");
     };
-    let _permit = match request_permit(&state.request_permits) {
+    let _permit = match state.admission.acquire(RequestClass::Other) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -2082,23 +2085,6 @@ fn json_response(value: &serde_json::Value) -> Response {
         .unwrap()
 }
 
-#[derive(Debug)]
-struct RequestPermit {
-    _request: OwnedSemaphorePermit,
-    chunk: Option<OwnedSemaphorePermit>,
-}
-
-fn request_permit(permits: &Arc<Semaphore>) -> Result<RequestPermit, Response> {
-    permits
-        .clone()
-        .try_acquire_owned()
-        .map(|permit| RequestPermit {
-            _request: permit,
-            chunk: None,
-        })
-        .map_err(|_| error_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"))
-}
-
 async fn serve_chunk(
     State(state): State<Arc<AppState>>,
     Path(offset): Path<String>,
@@ -2127,18 +2113,9 @@ async fn serve_chunk_response(
     method: &Method,
     uri: &Uri,
 ) -> Response {
-    let mut permit = match request_permit(&state.request_permits) {
+    let mut permit = match state.admission.acquire(RequestClass::Chunk) {
         Ok(permit) => permit,
         Err(response) => return retryable_chunk_response(response),
-    };
-    permit.chunk = match state.chunk_permits.clone().try_acquire_owned() {
-        Ok(permit) => Some(permit),
-        Err(_) => {
-            return retryable_chunk_response(error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Service Unavailable",
-            ));
-        }
     };
     if offset.is_empty() || !offset.bytes().all(|byte| byte.is_ascii_digit()) {
         return unmatched_response(method, uri);
@@ -2148,11 +2125,12 @@ async fn serve_chunk_response(
     };
     let gateway = state.gateway.clone();
     // Keep admission slots until retrieval finishes, even if the client disconnects.
+    let handler = permit.watch_handler();
     let retrieval = tokio::spawn(crate::HTTP_CACHE_LOOKUP.scope((), async move {
         let result = gateway.retrieve_chunk(offset).await;
         (result, permit)
     }));
-    let (result, permit) = match retrieval.await {
+    let (result, permit) = match handler.join(retrieval).await {
         Ok(result) => result,
         Err(error) => {
             return retryable_chunk_response(upstream_error_response(
@@ -2207,17 +2185,20 @@ fn retryable_chunk_response(mut response: Response) -> Response {
     response
 }
 
+fn is_arns_request(headers: &HeaderMap, config: &ServerConfig) -> bool {
+    let apex = config.apex_tx_id.is_some()
+        && request_host(headers).is_some_and(|host| {
+            config
+                .root_host(&host)
+                .is_some_and(|root| root.host == host)
+        });
+    apex || arns_name(headers, config).is_some()
+}
+
 async fn serve_arns(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let apex = request_host(&headers).is_some_and(|host| {
-        state
-            .config
-            .root_host(&host)
-            .is_some_and(|root| root.host == host)
-            && state.config.apex_tx_id.is_some()
-    });
-    if !apex && arns_name(&headers, &state.config).is_none() {
+    if !is_arns_request(&headers, &state.config) {
         if let Some(id) = request_sandbox_id(&headers, &state.config) {
-            let _permit = match request_permit(&state.request_permits) {
+            let _permit = match state.admission.acquire(RequestClass::Content) {
                 Ok(permit) => permit,
                 Err(response) => return response,
             };
@@ -2234,7 +2215,7 @@ async fn serve_arns(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         );
         return info_response(&state, identity);
     }
-    let permit = match request_permit(&state.request_permits) {
+    let permit = match state.admission.acquire(RequestClass::Arns) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -2248,7 +2229,7 @@ async fn serve_raw(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let permit = match request_permit(&state.request_permits) {
+    let permit = match state.admission.acquire(RequestClass::Content) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -2290,10 +2271,11 @@ async fn serve_raw(
 async fn retrieve_detached(
     state: &AppState,
     id: &str,
-    permit: RequestPermit,
+    mut permit: RequestPermit,
 ) -> Result<(VerifiedData, RequestPermit), Response> {
     let gateway = state.gateway.clone();
     let key = id.to_owned();
+    let handler = permit.watch_handler();
     let retrieval = tokio::spawn(profiling::scope(
         profiling::current(),
         crate::HTTP_CACHE_LOOKUP.scope((), async move {
@@ -2301,7 +2283,7 @@ async fn retrieve_detached(
             (result, permit)
         }),
     ));
-    match retrieval.await {
+    match handler.join(retrieval).await {
         Ok((Ok(verified), permit)) => Ok((verified, permit)),
         Ok((Err(error), _)) => Err(retrieval_error_response(id, error)),
         Err(error) => Err(upstream_error_response(
@@ -2341,12 +2323,22 @@ async fn serve_path(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    let permit = match request_permit(&state.request_permits) {
+    let (id, manifest_path) = path.split_once('/').unwrap_or((&path, ""));
+    let class = if is_data_id_shape(id) {
+        RequestClass::Content
+    } else if is_arns_request(&headers, &state.config) {
+        RequestClass::Arns
+    } else {
+        RequestClass::Other
+    };
+    let permit = match state.admission.acquire(class) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    let (id, manifest_path) = path.split_once('/').unwrap_or((&path, ""));
-    if let Ok(decoded_id) = decode_fixed::<32>(id, "data ID") {
+    if matches!(class, RequestClass::Content) {
+        let Ok(decoded_id) = decode_fixed::<32>(id, "data ID") else {
+            return invalid_id_response(id);
+        };
         if let Some(response) = sandbox_redirect(&state, &decoded_id, &uri, &headers) {
             return blocked_response(&state.gateway, id, None)
                 .await
@@ -2364,17 +2356,7 @@ async fn serve_path(
         )
         .await;
     }
-    if is_data_id_shape(id) {
-        return invalid_id_response(id);
-    }
-    let apex = state.config.apex_tx_id.is_some()
-        && request_host(&headers).is_some_and(|host| {
-            state
-                .config
-                .root_host(&host)
-                .is_some_and(|root| root.host == host)
-        });
-    if !apex && arns_name(&headers, &state.config).is_none() {
+    if !matches!(class, RequestClass::Arns) {
         return unmatched_response(&method, &uri);
     }
     serve_arns_path(&state, &headers, &path, permit).await
@@ -4395,8 +4377,7 @@ mod tests {
                 2,
             )
             .unwrap(),
-            request_permits: Arc::new(Semaphore::new(2)),
-            chunk_permits: Arc::new(Semaphore::new(1)),
+            admission: Admission::new(2),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -4860,8 +4841,7 @@ mod tests {
                 2,
             )
             .unwrap(),
-            request_permits: Arc::new(Semaphore::new(2)),
-            chunk_permits: Arc::new(Semaphore::new(1)),
+            admission: Admission::new(2),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -5223,8 +5203,7 @@ mod tests {
                 8,
             )
             .unwrap(),
-            request_permits: Arc::new(Semaphore::new(8)),
-            chunk_permits: Arc::new(Semaphore::new(4)),
+            admission: Admission::new(8),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -5241,7 +5220,7 @@ mod tests {
                 &state,
                 &headers,
                 "",
-                request_permit(&state.request_permits).unwrap(),
+                state.admission.acquire(RequestClass::Content).unwrap(),
             )
             .await;
             assert_eq!(response.status(), status, "{name}");
@@ -5288,12 +5267,12 @@ mod tests {
 
     #[test]
     fn rejects_saturated_requests_and_releases_permits() {
-        let permits = Arc::new(Semaphore::new(1));
-        let held = request_permit(&permits).unwrap();
-        let response = request_permit(&permits).unwrap_err();
+        let permits = Admission::new(1);
+        let held = permits.acquire(RequestClass::Content).unwrap();
+        let response = permits.acquire(RequestClass::Content).unwrap_err();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         drop(held);
-        assert!(request_permit(&permits).is_ok());
+        assert!(permits.acquire(RequestClass::Content).is_ok());
         assert!(
             ServerConfig::new(
                 "127.0.0.1:0",
@@ -5393,8 +5372,7 @@ mod tests {
                 2,
             )
             .unwrap(),
-            request_permits: Arc::new(Semaphore::new(2)),
-            chunk_permits: Arc::new(Semaphore::new(1)),
+            admission: Admission::new(2),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -5418,6 +5396,10 @@ mod tests {
             .unwrap();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
+        let snapshot = state.admission.snapshot(Duration::ZERO).unwrap();
+        let chunk = &snapshot["stats"]["chunk"];
+        assert_eq!(chunk["retained_started"], 1);
+        assert_eq!(chunk["retained"]["current"], 1);
 
         let app = Router::new()
             .route("/chunk/{offset}", get(serve_chunk))
@@ -5436,11 +5418,19 @@ mod tests {
         assert_eq!(saturated.headers()["retry-after"], "5");
         assert_eq!(saturated.headers()[CACHE_CONTROL], "no-store");
         release.notify_one();
-        let available = tokio::time::timeout(Duration::from_secs(5), state.chunk_permits.acquire())
-            .await
-            .unwrap()
-            .unwrap();
+        let available =
+            tokio::time::timeout(Duration::from_secs(5), state.admission.chunks.acquire())
+                .await
+                .unwrap()
+                .unwrap();
         drop(available);
+        let snapshot = state.admission.snapshot(Duration::ZERO).unwrap();
+        assert_eq!(snapshot["stats"]["rejected_chunk_cap"], 1);
+        let chunk = &snapshot["stats"]["chunk"];
+        assert_eq!(chunk["retained"]["current"], 0);
+        assert_eq!(chunk["retained"]["peak"], 1);
+        assert_eq!(chunk["retained_released"], 1);
+        assert!(chunk["released_retention_us"].as_u64().unwrap() > 0);
         let cached = client.get(&url).send().await.unwrap();
         assert_eq!(cached.status(), StatusCode::OK);
         assert_eq!(cached.headers()["x-cache"], "HIT");
@@ -5510,8 +5500,7 @@ mod tests {
                 2,
             )
             .unwrap(),
-            request_permits: Arc::new(Semaphore::new(2)),
-            chunk_permits: Arc::new(Semaphore::new(1)),
+            admission: Admission::new(2),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -5537,15 +5526,22 @@ mod tests {
             .unwrap();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
+        let snapshot = state.admission.snapshot(Duration::ZERO).unwrap();
+        assert_eq!(snapshot["stats"]["content"]["retained"]["current"], 1);
         release.notify_one();
         let idle = tokio::time::timeout(
             Duration::from_secs(5),
-            state.request_permits.acquire_many(2),
+            state.admission.shared.acquire_many(2),
         )
         .await
         .expect("detached retrieval finished")
         .unwrap();
         drop(idle);
+        let snapshot = state.admission.snapshot(Duration::ZERO).unwrap();
+        let content = &snapshot["stats"]["content"];
+        assert_eq!(content["current"], 0);
+        assert_eq!(content["retained"]["current"], 0);
+        assert_eq!(content["retained_released"], 1);
 
         let profile = Profile::http("raw");
         let cached = profiling::scope(Some(profile.clone()), request(state.clone())).await;
@@ -5701,14 +5697,12 @@ mod tests {
             offsets: None,
             gateway,
             config,
-            request_permits: Arc::new(Semaphore::new(2)),
-            chunk_permits: Arc::new(Semaphore::new(1)),
+            admission: Admission::new(2),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
         });
-        let mut occupied_chunk = request_permit(&state.request_permits).unwrap();
-        occupied_chunk.chunk = Some(state.chunk_permits.clone().try_acquire_owned().unwrap());
+        let _occupied_chunk = state.admission.acquire(RequestClass::Chunk).unwrap();
         let app = Router::new()
             .route("/", get(serve_arns))
             .route("/raw/{id}", get(serve_raw))
@@ -6076,8 +6070,7 @@ mod tests {
             offsets: None,
             gateway,
             config,
-            request_permits: Arc::new(Semaphore::new(4)),
-            chunk_permits: Arc::new(Semaphore::new(2)),
+            admission: Admission::new(4),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -6314,8 +6307,7 @@ mod tests {
                 1,
             )
             .unwrap(),
-            request_permits: Arc::new(Semaphore::new(1)),
-            chunk_permits: Arc::new(Semaphore::new(1)),
+            admission: Admission::new(1),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -6449,7 +6441,7 @@ mod tests {
             assert!(!conditional.headers().contains_key(header), "{header}");
         }
         assert!(conditional.bytes().await.unwrap().is_empty());
-        let _permit = request_permit(&state.request_permits).unwrap();
+        let _permit = state.admission.acquire(RequestClass::Content).unwrap();
         server.abort();
     }
 
@@ -6492,7 +6484,7 @@ mod tests {
         let mut limits = stream_limits();
         limits.stream_idle_timeout = Duration::from_secs(5);
         limits.stream_timeout = Duration::from_secs(30);
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let budget = Arc::new(SpoolBudget::new(GZIP_HELLO.len()));
         for (consume, expire) in [(true, false), (false, false), (false, true)] {
             let mut writer = ContentWriter::new(GZIP_HELLO.len(), 1, budget.clone())
@@ -6510,7 +6502,7 @@ mod tests {
                 None,
                 &headers,
                 &limits,
-                request_permit(&permits).unwrap(),
+                permits.acquire(RequestClass::Content).unwrap(),
             )
             .await
             .unwrap();
@@ -6535,7 +6527,7 @@ mod tests {
                 response.headers()["content-length"],
                 expected.len().to_string()
             );
-            assert!(request_permit(&permits).is_err());
+            assert!(permits.acquire(RequestClass::Content).is_err());
             assert!(
                 ContentWriter::new(GZIP_HELLO.len(), 1, budget.clone())
                     .await
@@ -6563,7 +6555,7 @@ mod tests {
             } else {
                 drop(response);
             }
-            let _permit = request_permit(&permits).unwrap();
+            let _permit = permits.acquire(RequestClass::Content).unwrap();
             drop(
                 ContentWriter::new(GZIP_HELLO.len(), 1, budget.clone())
                     .await
@@ -6617,7 +6609,7 @@ mod tests {
             Some(&resolution),
             &HeaderMap::new(),
             &stream_limits(),
-            request_permit(&Arc::new(Semaphore::new(1))).unwrap(),
+            Admission::new(1).acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -6639,7 +6631,7 @@ mod tests {
                 Some(&resolution),
                 &conditional,
                 &stream_limits(),
-                request_permit(&Arc::new(Semaphore::new(1))).unwrap(),
+                Admission::new(1).acquire(RequestClass::Content).unwrap(),
             )
             .await
             .unwrap();
@@ -6651,7 +6643,7 @@ mod tests {
             Some(&resolution),
             &HeaderMap::new(),
             &stream_limits(),
-            request_permit(&Arc::new(Semaphore::new(1))).unwrap(),
+            Admission::new(1).acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -6800,7 +6792,7 @@ mod tests {
     #[tokio::test]
     async fn if_range_requires_a_matching_strong_validator() {
         let limits = stream_limits();
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let etag = response_fixture(b"hello").etag;
         let weak = format!("W/{etag}");
         for (range, validator, partial) in [
@@ -6818,7 +6810,7 @@ mod tests {
                 None,
                 &headers,
                 &limits,
-                request_permit(&permits).unwrap(),
+                permits.acquire(RequestClass::Content).unwrap(),
             )
             .await
             .unwrap();
@@ -6847,7 +6839,7 @@ mod tests {
     #[tokio::test]
     async fn range_units_and_digests_match_the_selected_representation() {
         let limits = stream_limits();
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let expected_digest = format!("sha-256=:{}:", STANDARD.encode(Sha256::digest(b"hello")));
         for (range, conditional, if_range, status, representation_digest) in [
             ("items=0-1", false, false, StatusCode::OK, false),
@@ -6878,7 +6870,7 @@ mod tests {
                 None,
                 &headers,
                 &limits,
-                request_permit(&permits).unwrap(),
+                permits.acquire(RequestClass::Content).unwrap(),
             )
             .await
             .unwrap();
@@ -6904,7 +6896,7 @@ mod tests {
     #[tokio::test]
     async fn preserves_uploaded_json_content_types() {
         let limits = stream_limits();
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         for content_type in ["application/json", "application/json; charset=us-ascii"] {
             let mut verified = response_fixture(br#"{"name":"example"}"#);
             verified.content_type = content_type.to_owned();
@@ -6913,7 +6905,7 @@ mod tests {
                 None,
                 &HeaderMap::new(),
                 &limits,
-                request_permit(&permits).unwrap(),
+                permits.acquire(RequestClass::Content).unwrap(),
             )
             .await
             .unwrap();
@@ -6931,7 +6923,7 @@ mod tests {
     #[tokio::test]
     async fn unstable_data_is_labelled_and_cached_briefly() {
         let limits = stream_limits();
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         for (stable, label, cache_control) in [
             (true, "true", "public, max-age=2592000, immutable"),
             (false, "false", "public, max-age=43200"),
@@ -6943,7 +6935,7 @@ mod tests {
                 None,
                 &HeaderMap::new(),
                 &limits,
-                request_permit(&permits).unwrap(),
+                permits.acquire(RequestClass::Content).unwrap(),
             )
             .await
             .unwrap();
@@ -6954,7 +6946,7 @@ mod tests {
     #[tokio::test]
     async fn serves_single_ranges_and_etag_conditionals() {
         let limits = stream_limits();
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let verified = || response_fixture(b"hello");
 
         let mut headers = HeaderMap::new();
@@ -6964,7 +6956,7 @@ mod tests {
             None,
             &headers,
             &limits,
-            request_permit(&permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -6988,7 +6980,7 @@ mod tests {
             None,
             &headers,
             &limits,
-            request_permit(&permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -7009,7 +7001,7 @@ mod tests {
             None,
             &headers,
             &limits,
-            request_permit(&permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -7039,7 +7031,7 @@ mod tests {
     #[tokio::test]
     async fn builds_chunk_json_raw_and_conditional_responses() {
         let limits = stream_limits();
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let verified = || {
             (
                 Arc::new(VerifiedChunk {
@@ -7065,7 +7057,7 @@ mod tests {
             None,
             &HeaderMap::new(),
             &limits,
-            request_permit(&permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -7091,7 +7083,7 @@ mod tests {
             None,
             &HeaderMap::new(),
             &limits,
-            request_permit(&permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -7124,7 +7116,7 @@ mod tests {
             None,
             &headers,
             &limits,
-            request_permit(&permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -7146,18 +7138,14 @@ mod tests {
         );
     }
 
-    async fn spooled_body(
-        limits: &Config,
-        permits: &Arc<Semaphore>,
-        budget: Arc<SpoolBudget>,
-    ) -> Body {
+    async fn spooled_body(limits: &Config, permits: &Admission, budget: Arc<SpoolBudget>) -> Body {
         let mut writer = ContentWriter::new(5, 1, budget).await.unwrap();
         writer.write(b"hello").await.unwrap();
         let (content, _) = writer.finish().await.unwrap();
         content_body(
             content.slice(1..4).unwrap(),
             limits,
-            request_permit(permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap()
@@ -7166,12 +7154,14 @@ mod tests {
     #[tokio::test]
     async fn spooled_response_releases_resources_on_drop_and_completion() {
         let limits = stream_limits();
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let budget = Arc::new(SpoolBudget::new(5));
         for cancel in [true, false] {
             let body = spooled_body(&limits, &permits, budget.clone()).await;
+            let snapshot = permits.snapshot(Duration::ZERO).unwrap();
+            assert_eq!(snapshot["stats"]["content"]["current"], 1);
             assert_eq!(
-                request_permit(&permits).unwrap_err().status(),
+                permits.acquire(RequestClass::Content).unwrap_err().status(),
                 StatusCode::SERVICE_UNAVAILABLE
             );
             assert!(ContentWriter::new(5, 1, budget.clone()).await.is_err());
@@ -7180,7 +7170,10 @@ mod tests {
             } else {
                 assert_eq!(&axum::body::to_bytes(body, 3).await.unwrap()[..], b"ell");
             }
-            let _permit = request_permit(&permits).unwrap();
+            let snapshot = permits.snapshot(Duration::ZERO).unwrap();
+            assert_eq!(snapshot["stats"]["content"]["current"], 0);
+            assert_eq!(snapshot["stats"]["content"]["retained_started"], 0);
+            let _permit = permits.acquire(RequestClass::Content).unwrap();
             drop(ContentWriter::new(5, 1, budget.clone()).await.unwrap());
         }
     }
@@ -7190,7 +7183,7 @@ mod tests {
         let mut limits = stream_limits();
         limits.stream_idle_timeout = Duration::from_secs(5);
         limits.stream_timeout = Duration::from_secs(30);
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let budget = Arc::new(SpoolBudget::new(5));
         let body = spooled_body(&limits, &permits, budget.clone()).await;
         tokio::time::pause();
@@ -7198,7 +7191,7 @@ mod tests {
         tokio::time::advance(limits.stream_idle_timeout).await;
         let _permit = tokio::time::timeout(
             Duration::from_millis(1),
-            Arc::clone(&permits).acquire_owned(),
+            Arc::clone(&permits.shared).acquire_owned(),
         )
         .await
         .unwrap()
@@ -7212,11 +7205,11 @@ mod tests {
         let mut limits = stream_limits();
         limits.stream_idle_timeout = Duration::from_secs(5);
         limits.stream_timeout = Duration::from_secs(7);
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Admission::new(1);
         let mut body = content_body(
             vec![42; RESPONSE_CHUNK_BYTES * 3].into(),
             &limits,
-            request_permit(&permits).unwrap(),
+            permits.acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
@@ -7232,10 +7225,10 @@ mod tests {
         }
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
-        assert!(request_permit(&permits).is_err());
+        assert!(permits.acquire(RequestClass::Content).is_err());
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
-        let _permit = request_permit(&permits).unwrap();
+        let _permit = permits.acquire(RequestClass::Content).unwrap();
         assert!(
             axum::body::to_bytes(body, RESPONSE_CHUNK_BYTES)
                 .await
