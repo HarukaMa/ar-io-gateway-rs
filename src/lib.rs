@@ -522,11 +522,11 @@ impl std::fmt::Display for UnconfirmedNotFound {
 impl std::error::Error for UnconfirmedNotFound {}
 
 #[derive(Debug)]
-struct SourceRateLimited(String);
+struct SourceRateLimited;
 
 impl std::fmt::Display for SourceRateLimited {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} is rate limited", self.0)
+        formatter.write_str("discovery source is rate limited")
     }
 }
 
@@ -734,6 +734,7 @@ struct DiscoveryStats {
 pub struct Gateway {
     config: Config,
     client: Client,
+    offsets_client: Client,
     cache: Arc<Mutex<ContentCache>>,
     content_cache_stats: HttpCacheCounters,
     chunk_cache_stats: HttpCacheCounters,
@@ -835,12 +836,18 @@ impl Gateway {
             .timeout(config.request_timeout)
             .build()
             .context("failed to build HTTP client")?;
+        let offsets_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(config.request_timeout.min(Duration::from_secs(3)))
+            .build()
+            .context("failed to build offsets client")?;
         let peers = Arc::new(peers::PeerState::new(&config.trusted_node_url)?);
         Ok(Self {
             spool_budget: Arc::new(SpoolBudget::new(config.max_spool_bytes)),
             bundle_writers: Arc::new(tokio::sync::Semaphore::new(config.index_writers)),
             config,
             client,
+            offsets_client,
             cache: Arc::new(Mutex::new(ContentCache::default())),
             content_cache_stats: Default::default(),
             chunk_cache_stats: Default::default(),
@@ -2050,10 +2057,11 @@ impl Gateway {
             BundleHint::External { source, .. } => Some(source),
             BundleHint::Indexed(_) => None,
         };
-        let mut pending = VecDeque::from([(parent_id, Vec::new())]);
+        let mut pending = VecDeque::from([(parent_id, Vec::new(), false)]);
+        let mut offset_hints = HashMap::new();
         let mut scheduled = 1;
         let mut failures = Vec::new();
-        while let Some((parent_id, ancestors)) = pending.pop_front() {
+        while let Some((parent_id, ancestors, root_only)) = pending.pop_front() {
             let attempt = async {
                 let parent = decode_fixed::<32>(&parent_id, "bundle parent ID")?;
                 ensure!(
@@ -2071,10 +2079,30 @@ impl Gateway {
                         match self.authenticate_root(&parent_id).await {
                             Ok(root) => IndexingRoot::Partial(Arc::new(root)),
                             Err(error) if error.is::<ContentNotFound>() => {
-                                let Some(source) = source else {
+                                let Some(source) = source.filter(|_| !root_only) else {
                                     bail!("bundle parent transaction {parent_id} was not found");
                                 };
-                                let hints = self.discover_from(&parent_id, source).await?;
+                                let mut hints = self.discover_from(&parent_id, source).await?;
+                                // An offsets response names only the outer L1. Never follow it
+                                // through another item or trust byte ranges from the provider.
+                                let root_only = hints.is_empty();
+                                if root_only
+                                    && ancestors.len() + 1 < MAX_BUNDLE_DEPTH
+                                    && scheduled < MAX_DISCOVERY_PATHS
+                                {
+                                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                                        offset_hints.entry(parent)
+                                    {
+                                        entry.insert(self.offsets_root(&parent_id, source).await);
+                                    }
+                                    if let Some(candidate) = &offset_hints[&parent] {
+                                        hints.push(BundleHint::External {
+                                            parent_id: candidate.root_tx_id.clone(),
+                                            data_size: candidate.data_size.to_string(),
+                                            source: source.clone(),
+                                        });
+                                    }
+                                }
                                 ensure!(
                                     !hints.is_empty(),
                                     "bundle parent transaction {parent_id} was not found"
@@ -2102,7 +2130,7 @@ impl Gateway {
                                         parent,
                                         parse_u128(&data_size, "discovered ancestor size")?,
                                     ));
-                                    pending.push_back((next_parent, path));
+                                    pending.push_back((next_parent, path, root_only));
                                     scheduled += 1;
                                 }
                                 return Ok(None);
@@ -2297,8 +2325,7 @@ impl Gateway {
         Ok(None)
     }
 
-    async fn discover_from(&self, id: &str, source: &str) -> Result<Vec<BundleHint>> {
-        diagnostics::check("bundle_discovery", id, async {
+    fn check_discovery_source(&self, source: &str) -> Result<()> {
         if self
             .parked_sources
             .lock()
@@ -2306,9 +2333,64 @@ impl Gateway {
             .get(source)
             .is_some_and(|expiry| *expiry > Instant::now())
         {
-            self.discovery_stats.parked_skips.fetch_add(1, Ordering::Relaxed);
-            return Err(SourceRateLimited(source.to_owned()).into());
+            self.discovery_stats
+                .parked_skips
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(SourceRateLimited.into());
         }
+        Ok(())
+    }
+
+    fn check_discovery_rate_limit(&self, source: &str, response: &reqwest::Response) -> Result<()> {
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let park = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                .map_or(Duration::from_secs(60), Duration::from_secs)
+                .clamp(Duration::from_secs(1), MAX_DISCOVERY_PARK);
+            eprintln!(
+                "parked discovery source for {}s after HTTP 429",
+                park.as_secs()
+            );
+            let until = Instant::now() + park;
+            self.parked_sources
+                .lock()
+                .unwrap()
+                .entry(source.to_owned())
+                .and_modify(|expiry| *expiry = (*expiry).max(until))
+                .or_insert(until);
+            return Err(SourceRateLimited.into());
+        }
+        Ok(())
+    }
+
+    async fn offsets_root(&self, id: &str, source: &str) -> Option<OffsetsRoot> {
+        const LIMIT: usize = 4096;
+        self.check_discovery_source(source).ok()?;
+        // Use only the configured origin, not GraphQL credentials, query or path.
+        let origin = Url::parse(source).ok()?.origin().ascii_serialization();
+        let response = self
+            .offsets_client
+            .get(format!("{origin}/ar-io/offsets/{id}"))
+            .send()
+            .await
+            .ok()?;
+        self.check_discovery_rate_limit(source, &response).ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let hint: OffsetsRoot =
+            read_json_response_with_limit(response, LIMIT, &AtomicUsize::new(LIMIT), None)
+                .await
+                .ok()?;
+        decode_fixed::<32>(&hint.root_tx_id, "offsets root ID").ok()?;
+        (hint.root_tx_id != id && hint.data_size > 0).then_some(hint)
+    }
+
+    async fn discover_from(&self, id: &str, source: &str) -> Result<Vec<BundleHint>> {
+        diagnostics::check("bundle_discovery", id, async {
+        self.check_discovery_source(source)?;
         self.discovery_stats.graphql_sent.fetch_add(1, Ordering::Relaxed);
         let response = self
             .client
@@ -2321,23 +2403,7 @@ impl Gateway {
             .await
             .context("HTTP request failed")
             .context("failed to discover data location")?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let park = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
-                .map_or(Duration::from_secs(60), Duration::from_secs)
-                .clamp(Duration::from_secs(1), MAX_DISCOVERY_PARK);
-            eprintln!("parked {source} for {}s after HTTP 429", park.as_secs());
-            let until = Instant::now() + park;
-            self.parked_sources
-                .lock()
-                .unwrap()
-                .entry(source.to_owned())
-                .and_modify(|expiry| *expiry = (*expiry).max(until))
-                .or_insert(until);
-            return Err(SourceRateLimited(source.to_owned()).into());
-        }
+        self.check_discovery_rate_limit(source, &response)?;
         let response: GraphQlResponse = read_json_response(
             response
                 .error_for_status()
@@ -4010,6 +4076,13 @@ struct Transaction {
 struct Tag {
     name: String,
     value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OffsetsRoot {
+    root_tx_id: String,
+    data_size: u64,
 }
 
 #[derive(Deserialize)]
@@ -7116,7 +7189,9 @@ mod tests {
         let requested_id = leaf_id.clone();
         let nested_id = inner_id.clone();
         let app =
-            Router::new().fallback(move |uri: axum::http::Uri, body: Bytes| {
+            Router::new().route("/ar-io/offsets/{id}", axum::routing::get(|| async {
+                axum::http::StatusCode::NOT_FOUND
+            })).fallback(move |uri: axum::http::Uri, body: Bytes| {
                 let query: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 let requested = query["variables"]["ids"][0].as_str().unwrap();
                 let location = if requested == leaf_id {
@@ -7283,6 +7358,177 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn offsets_only_hint_a_missing_direct_ancestor() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use serde_json::json;
+
+        let payload = b"nested offsets fallback";
+        let tags: &[(&[u8], &[u8])] =
+            &[(b"bundle-format", b"binary"), (b"bundle-version", b"2.0.0")];
+        let (leaf, leaf_id) = signed_data_item(payload, &[]);
+        let inner_data = encode_bundle(&[&leaf]);
+        let size = inner_data.len();
+        let (mut inner, inner_id) = signed_data_item(&inner_data, tags);
+        let root = encode_bundle(&[&inner]);
+        let (fixture, root_id, corrupt, server, _) = retrieval_fixture(&root, tags, None).await;
+        let _server = tokio_util::task::AbortOnDropHandle::new(server);
+        let leaf_id = URL_SAFE_NO_PAD.encode(leaf_id);
+        let inner_id = URL_SAFE_NO_PAD.encode(inner_id);
+        let valid = json!({"rootTxId": root_id, "dataSize": size, "rootDataOffset": 999999});
+        let reply = Arc::new(Mutex::new((StatusCode::OK, valid.to_string())));
+        let response = reply.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let requested = leaf_id.clone();
+        let parent = inner_id.clone();
+        let app = Router::new()
+            .route(
+                "/graphql",
+                post(move |Json(query): Json<serde_json::Value>| {
+                    let id = &query["variables"]["ids"][0];
+                    let edges = if id.as_str() == Some(requested.as_str()) {
+                        vec![json!({"node": {"id": id, "bundledIn": {"id": parent},
+                        "data": {"size": payload.len().to_string()}}})]
+                    } else {
+                        vec![]
+                    };
+                    async move { Json(json!({"data": {"transactions": {"edges": edges}}})) }
+                }),
+            )
+            .route(
+                &format!("/ar-io/offsets/{inner_id}"),
+                get(
+                    move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        assert!(uri.query().is_none() && !headers.contains_key("authorization"));
+                        let (status, body) = response.lock().unwrap().clone();
+                        async move { (status, [("location", "/redirect")], body) }
+                    },
+                ),
+            )
+            .route(
+                "/redirect",
+                get({
+                    let valid = valid.clone();
+                    move || async move { Json(valid) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!(
+            "http://user:password@{}/graphql?key=test",
+            listener.local_addr().unwrap()
+        );
+        let _discovery = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let mut config = fixture.config.clone();
+        config.graphql_sources = vec![source];
+        let gateway = Gateway::new(config.clone()).unwrap();
+        let data = gateway.retrieve_bundled(&leaf_id).await.unwrap();
+        assert_eq!(
+            data.bytes.read_all(payload.len()).await.unwrap().as_ref(),
+            payload
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let wrong_leaf_size = BundleHint::External {
+            parent_id: inner_id.clone(),
+            data_size: (payload.len() + 1).to_string(),
+            source: config.graphql_sources[0].clone(),
+        };
+        let error = Gateway::new(config.clone())
+            .unwrap()
+            .retrieve_bundled_with_hint(&leaf_id, wrong_leaf_size)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("discovered data item size"),
+            "{error:#}"
+        );
+
+        for (status, body, message) in [
+            (
+                StatusCode::OK,
+                json!({"rootTxId": root_id, "dataSize": size + 1}).to_string(),
+                "discovered ancestor size",
+            ),
+            (
+                StatusCode::OK,
+                json!({"rootTxId": inner_id, "dataSize": size}).to_string(),
+                "was not found",
+            ),
+            (
+                StatusCode::OK,
+                json!({"rootTxId": "invalid", "dataSize": size}).to_string(),
+                "was not found",
+            ),
+            (
+                StatusCode::OK,
+                json!({"rootTxId": URL_SAFE_NO_PAD.encode([99; 32]), "dataSize": size}).to_string(),
+                "was not found",
+            ),
+            (
+                StatusCode::OK,
+                format!("{valid}{}", " ".repeat(4096)),
+                "was not found",
+            ),
+            (StatusCode::FOUND, String::new(), "was not found"),
+        ] {
+            *reply.lock().unwrap() = (status, body);
+            let gateway = Gateway::new(config.clone()).unwrap();
+            let error = gateway.retrieve_bundled(&leaf_id).await.unwrap_err();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+            assert_eq!(
+                gateway.discovery_stats.graphql_sent.load(Ordering::Relaxed),
+                2
+            );
+        }
+        *reply.lock().unwrap() = (StatusCode::TOO_MANY_REQUESTS, String::new());
+        let gateway = Gateway::new(config.clone()).unwrap();
+        assert!(gateway.retrieve_bundled(&leaf_id).await.is_err());
+        let before = requests.load(Ordering::SeqCst);
+        let source = &config.graphql_sources[0];
+        assert!(
+            gateway
+                .check_discovery_source(source)
+                .unwrap_err()
+                .is::<SourceRateLimited>()
+        );
+        assert!(gateway.offsets_root(&inner_id, source).await.is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), before);
+
+        *reply.lock().unwrap() = (StatusCode::OK, valid.to_string());
+        corrupt.store(true, Ordering::SeqCst);
+        assert!(
+            Gateway::new(config.clone())
+                .unwrap()
+                .retrieve_bundled(&leaf_id)
+                .await
+                .is_err()
+        );
+
+        *inner.last_mut().unwrap() ^= 1;
+        let forged = encode_bundle(&[&inner]);
+        let (fixture, forged_id, _, server, _) = retrieval_fixture(&forged, tags, None).await;
+        let _forged_server = tokio_util::task::AbortOnDropHandle::new(server);
+        let mut forged_config = fixture.config.clone();
+        forged_config.graphql_sources = config.graphql_sources;
+        *reply.lock().unwrap() = (
+            StatusCode::OK,
+            json!({"rootTxId": forged_id, "dataSize": size}).to_string(),
+        );
+        let error = Gateway::new(forged_config)
+            .unwrap()
+            .retrieve_bundled(&leaf_id)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("signature"), "{error:#}");
     }
 
     #[tokio::test]
