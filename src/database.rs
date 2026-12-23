@@ -1503,13 +1503,16 @@ impl BlockStore {
 
     // An empty query waits behind earlier commands on this connection. Its
     // elapsed time also includes transport and scheduling, so it is an upper bound.
+    pub(crate) async fn round_trip(&self) -> Result<()> {
+        self.client.simple_query("").await?;
+        Ok(())
+    }
+
     pub(crate) async fn profile_round_trip(&self) {
         if crate::profiling::current().is_some_and(|p| p.is_http()) {
-            let _ = crate::profiling::measure(crate::profiling::Stage::DbRoundTrip, async {
-                self.client.simple_query("").await?;
-                Ok(())
-            })
-            .await;
+            let _ =
+                crate::profiling::measure(crate::profiling::Stage::DbRoundTrip, self.round_trip())
+                    .await;
         }
     }
 
@@ -5871,6 +5874,85 @@ mod tests {
         }.await;
         store.client.batch_execute("ROLLBACK").await?;
         result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ar_io_rust_test"]
+    async fn serving_publication_and_chunk_header_queries_are_isolated() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use futures_util::FutureExt;
+
+        let store = Arc::new(BlockStore::connect(&std::env::var("DATABASE_URL")?).await?);
+        let database: String = store
+            .client
+            .query_one("SELECT current_database()", &[])
+            .await?
+            .get(0);
+        ensure!(
+            database == "ar_io_rust_test",
+            "requires the dedicated test database"
+        );
+        let mut base = crate::cache_tests::gateway();
+        base.block_store = Some(store.clone());
+        let uncached = base.clone().with_serving_connections().await?;
+        assert!(uncached.publication_store.is_none());
+        drop(uncached);
+        let directory = tempfile::tempdir()?;
+        let gateway = base
+            .with_disk_cache(directory.path().into(), 0)
+            .await?
+            .with_serving_connections()
+            .await?;
+        let publisher = gateway.cache_publisher().unwrap();
+        let optional = gateway.chunk_tx_store.as_ref().unwrap();
+        let settings = optional.client.query_one(
+            "SELECT current_setting('statement_timeout'), current_setting('transaction_read_only')",
+            &[],
+        ).await?;
+        assert_eq!(settings.get::<_, &str>(0), "400ms");
+        assert_eq!(settings.get::<_, &str>(1), "on");
+
+        // A stalled publisher must not hold up either reader.
+        let slow = publisher.client.batch_execute("SELECT pg_sleep(1)");
+        tokio::pin!(slow);
+        assert!(slow.as_mut().now_or_never().is_none());
+        tokio::select! {
+            biased;
+            result = &mut slow => anyhow::bail!("publisher completed before reads: {result:?}"),
+            result = async { tokio::try_join!(store.round_trip(), optional.round_trip()) } => {
+                result?;
+            }
+        }
+        slow.await?;
+
+        let chunk = crate::VerifiedChunk {
+            bytes: crate::Content::from(vec![1]),
+            chunk: String::new(),
+            data_path: String::new(),
+            tx_path: String::new(),
+            data_root: URL_SAFE_NO_PAD.encode([1; 32]),
+            data_size: 1,
+            start_offset: 1,
+            relative_start_offset: 0,
+            read_offset: 1,
+            tx_start_offset: 1,
+            source_host: String::new(),
+        };
+        // Drop the first waiter with its query queued behind an in-flight command.
+        let slow = optional.client.batch_execute("SELECT pg_sleep(0.25)");
+        tokio::pin!(slow);
+        assert!(slow.as_mut().now_or_never().is_none());
+        assert!(gateway.chunk_tx_id(1, &chunk).now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(gateway.chunk_tx_slot.available_permits(), 0);
+        assert!(gateway.chunk_tx_id(1, &chunk).await?.is_none());
+        assert_eq!(
+            gateway.take_http_cache_stats().unwrap()["chunk_tx_id_busy"],
+            1
+        );
+        slow.await?;
+        let _slot = timeout(Duration::from_secs(2), gateway.chunk_tx_slot.acquire()).await??;
+        Ok(())
     }
 
     #[tokio::test]

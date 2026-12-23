@@ -604,6 +604,7 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .context("failed to bind HTTP listener")?;
+    let gateway = gateway.with_serving_connections().await?;
     let offsets = match &gateway.block_store {
         Some(store) => Some(Arc::new(OffsetReader::new(store.offset_reader().await?))),
         None => None,
@@ -669,6 +670,10 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
     if state.gateway.block_store.is_some() {
         refresh_tasks.spawn(refresh_indexing_status(Arc::clone(&state)));
         refresh_tasks.spawn(refresh_bundle_totals(Arc::clone(&state)));
+        let db_state = state.clone();
+        refresh_tasks.spawn(async move {
+            db_state.gateway.sample_db_round_trips().await;
+        });
     }
     if state.gateway.disk_cache.is_some() {
         let cache_state = state.clone();
@@ -2199,7 +2204,11 @@ fn is_arns_request(headers: &HeaderMap, config: &ServerConfig) -> bool {
     apex || arns_name(headers, config).is_some()
 }
 
-async fn serve_arns(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn serve_arns(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
     if !is_arns_request(&headers, &state.config) {
         if let Some(id) = request_sandbox_id(&headers, &state.config) {
             let _permit = match state.admission.acquire(RequestClass::Content) {
@@ -2223,7 +2232,7 @@ async fn serve_arns(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    serve_arns_path(&state, &headers, "", permit).await
+    serve_arns_path(&state, &method, &headers, "", permit).await
 }
 
 async fn serve_raw(
@@ -2263,7 +2272,7 @@ async fn serve_raw(
     {
         return response;
     }
-    serve_verified_response(&state, verified, None, &headers, permit)
+    serve_verified_response(&state, verified, None, &method, &headers, permit)
         .await
         .unwrap_or_else(|error| {
             eprintln!("response construction failed: {error:#}");
@@ -2357,6 +2366,7 @@ async fn serve_path(
             manifest_path.is_empty() && !uri.path().ends_with('/'),
             uri.query(),
             None,
+            &method,
             &headers,
             permit,
         )
@@ -2365,11 +2375,12 @@ async fn serve_path(
     if !matches!(class, RequestClass::Arns) {
         return unmatched_response(&method, &uri);
     }
-    serve_arns_path(&state, &headers, &path, permit).await
+    serve_arns_path(&state, &method, &headers, &path, permit).await
 }
 
 async fn serve_arns_path(
     state: &AppState,
+    method: &Method,
     headers: &HeaderMap,
     path: &str,
     permit: RequestPermit,
@@ -2383,7 +2394,7 @@ async fn serve_arns_path(
         })
     {
         let mut response =
-            retrieve_response(state, id, path, false, None, None, headers, permit).await;
+            retrieve_response(state, id, path, false, None, None, method, headers, permit).await;
         if response.status().is_success()
             || matches!(
                 response.status(),
@@ -2430,6 +2441,7 @@ async fn serve_arns_path(
         false,
         None,
         Some(&resolution),
+        method,
         headers,
         permit,
     )
@@ -2464,6 +2476,7 @@ async fn retrieve_response(
     add_trailing_slash: bool,
     query: Option<&str>,
     resolution: Option<&Resolution>,
+    method: &Method,
     headers: &HeaderMap,
     permit: RequestPermit,
 ) -> Response {
@@ -2480,7 +2493,7 @@ async fn retrieve_response(
         return response;
     }
     if !is_manifest_content_type(&verified.content_type) {
-        return serve_verified_response(state, verified, resolution, headers, permit)
+        return serve_verified_response(state, verified, resolution, method, headers, permit)
             .await
             .unwrap_or_else(|error| {
                 eprintln!("response construction failed: {error:#}");
@@ -2521,12 +2534,13 @@ async fn retrieve_response(
     {
         return response;
     }
-    let mut response = serve_verified_response(state, verified_target, resolution, headers, permit)
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("response construction failed: {error:#}");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-        });
+    let mut response =
+        serve_verified_response(state, verified_target, resolution, method, headers, permit)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("response construction failed: {error:#}");
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+            });
     if fallback && response.status() != StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS {
         response.headers_mut().insert(
             CACHE_CONTROL,
@@ -3346,9 +3360,14 @@ fn multipart_content(
     ranges: &[(usize, usize)],
     content_type: &str,
     boundary: &str,
+    head: bool,
 ) -> Result<(Vec<Content>, usize)> {
     HeaderValue::from_str(content_type).context("invalid multipart content type")?;
-    let mut parts = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut parts = if head {
+        Vec::new()
+    } else {
+        Vec::with_capacity(ranges.len() * 2 + 1)
+    };
     let mut length = 0_usize;
     let total = content.len();
     for (index, &(start, end)) in ranges.iter().enumerate() {
@@ -3356,19 +3375,22 @@ fn multipart_content(
         let header = format!(
             "{separator}--{boundary}\r\nContent-Type: {content_type}\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n"
         );
-        let range = content.slice(start..end + 1)?;
         length = length
             .checked_add(header.len())
-            .and_then(|length| length.checked_add(range.len()))
+            .and_then(|length| length.checked_add(end - start + 1))
             .context("multipart response length overflow")?;
-        parts.push(header.into_bytes().into());
-        parts.push(range);
+        if !head {
+            parts.push(header.into_bytes().into());
+            parts.push(content.slice(start..end + 1)?);
+        }
     }
     let closing = format!("\r\n--{boundary}--\r\n");
     length = length
         .checked_add(closing.len())
         .context("multipart response length overflow")?;
-    parts.push(closing.into_bytes().into());
+    if !head {
+        parts.push(closing.into_bytes().into());
+    }
     Ok((parts, length))
 }
 
@@ -3574,6 +3596,7 @@ async fn serve_verified_response(
     state: &AppState,
     verified: VerifiedData,
     resolution: Option<&Resolution>,
+    method: &Method,
     headers: &HeaderMap,
     permit: RequestPermit,
 ) -> Result<Response> {
@@ -3612,7 +3635,7 @@ async fn serve_verified_response(
     };
     let mut response = measure(
         Stage::ResponseBuild,
-        verified_response(verified, resolution, headers, limits, permit),
+        verified_response(verified, resolution, method, headers, limits, permit),
     )
     .await?;
     if let Some(offsets) = offsets {
@@ -3624,10 +3647,12 @@ async fn serve_verified_response(
 async fn verified_response(
     verified: VerifiedData,
     resolution: Option<&Resolution>,
+    method: &Method,
     request_headers: &HeaderMap,
     limits: &Config,
     permit: RequestPermit,
 ) -> Result<Response> {
+    let head = *method == Method::HEAD;
     ensure!(
         verified.bytes.len() == verified.content_length,
         "verified content length mismatch"
@@ -3734,7 +3759,11 @@ async fn verified_response(
                 .status(status)
                 .header("content-type", "text/plain; charset=utf-8")
                 .header("content-length", message.len().to_string())
-                .body(Body::from(message))
+                .body(if head {
+                    Body::empty()
+                } else {
+                    Body::from(message)
+                })
                 .context("failed to construct range error response");
         }
     };
@@ -3757,10 +3786,20 @@ async fn verified_response(
         && ranges.len() > 1
     {
         let boundary = format!("ar-io-{digest}");
-        let (parts, content_length) =
-            multipart_content(&verified.bytes, ranges, &verified.content_type, &boundary)?;
-        let mut parts = parts.into_iter();
-        let first = parts.next().context("multipart response has no parts")?;
+        let (parts, content_length) = multipart_content(
+            &verified.bytes,
+            ranges,
+            &verified.content_type,
+            &boundary,
+            head,
+        )?;
+        let body = if head {
+            Body::empty()
+        } else {
+            let mut parts = parts.into_iter();
+            let first = parts.next().context("multipart response has no parts")?;
+            response_body(first, parts, limits, permit).await?
+        };
         // Preserve Node's encoded multipart wire contract.
         return builder
             .status(StatusCode::PARTIAL_CONTENT)
@@ -3769,7 +3808,7 @@ async fn verified_response(
                 format!("multipart/byteranges; boundary={boundary}"),
             )
             .header("content-length", content_length.to_string())
-            .body(response_body(first, parts, limits, permit).await?)
+            .body(body)
             .context("failed to construct multipart response");
     }
     let content_type = super::response_content_type(verified.content_type);
@@ -3786,14 +3825,22 @@ async fn verified_response(
                     "content-range",
                     format!("bytes {start}-{end}/{}", verified.content_length),
                 )
-                .body(content_body(verified.bytes.slice(start..end + 1)?, limits, permit).await?)
+                .body(if head {
+                    Body::empty()
+                } else {
+                    content_body(verified.bytes.slice(start..end + 1)?, limits, permit).await?
+                })
                 .context("failed to construct partial response")
         }
         None => builder
             .status(StatusCode::OK)
             .header("content-type", content_type.as_str())
             .header("content-length", verified.content_length.to_string())
-            .body(content_body(verified.bytes, limits, permit).await?)
+            .body(if head {
+                Body::empty()
+            } else {
+                content_body(verified.bytes, limits, permit).await?
+            })
             .context("failed to construct HTTP response"),
     }
 }
@@ -5224,6 +5271,7 @@ mod tests {
             headers.insert(HOST, format!("{name}.example.com").parse().unwrap());
             let response = serve_arns_path(
                 &state,
+                &Method::GET,
                 &headers,
                 "",
                 state.admission.acquire(RequestClass::Content).unwrap(),
@@ -6551,6 +6599,7 @@ mod tests {
             let response = verified_response(
                 verified,
                 None,
+                &Method::GET,
                 &headers,
                 &limits,
                 permits.acquire(RequestClass::Content).unwrap(),
@@ -6658,12 +6707,25 @@ mod tests {
         let response = verified_response(
             verified.clone(),
             Some(&resolution),
+            &Method::GET,
             &HeaderMap::new(),
             &stream_limits(),
             Admission::new(1).acquire(RequestClass::Content).unwrap(),
         )
         .await
         .unwrap();
+        let head = verified_response(
+            verified.clone(),
+            Some(&resolution),
+            &Method::HEAD,
+            &HeaderMap::new(),
+            &stream_limits(),
+            Admission::new(1).acquire(RequestClass::Arns).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.status(), response.status());
+        assert_eq!(head.headers(), response.headers());
         let headers = response.headers();
         assert_eq!(headers["content-type"], "text/html; charset=utf-8");
         assert_eq!(headers["content-length"], "5");
@@ -6680,6 +6742,7 @@ mod tests {
             let response = verified_response(
                 verified.clone(),
                 Some(&resolution),
+                &Method::GET,
                 &conditional,
                 &stream_limits(),
                 Admission::new(1).acquire(RequestClass::Content).unwrap(),
@@ -6692,6 +6755,7 @@ mod tests {
         let aged = verified_response(
             verified.clone(),
             Some(&resolution),
+            &Method::GET,
             &HeaderMap::new(),
             &stream_limits(),
             Admission::new(1).acquire(RequestClass::Content).unwrap(),
@@ -6859,6 +6923,7 @@ mod tests {
             let response = verified_response(
                 response_fixture(b"hello"),
                 None,
+                &Method::GET,
                 &headers,
                 &limits,
                 permits.acquire(RequestClass::Content).unwrap(),
@@ -6919,6 +6984,7 @@ mod tests {
             let response = verified_response(
                 verified,
                 None,
+                &Method::GET,
                 &headers,
                 &limits,
                 permits.acquire(RequestClass::Content).unwrap(),
@@ -6945,6 +7011,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn head_matches_encoded_get_without_holding_stream_capacity() {
+        let limits = stream_limits();
+        let permits = Admission::new(1);
+        let mut verified = response_fixture(GZIP_HELLO);
+        verified.content_encoding = Some("gzip".to_owned());
+        for (range, conditional) in [
+            (None, false),
+            (Some("bytes=1-3"), false),
+            (Some("bytes=1-3,7-8"), false),
+            (Some("bytes=99-"), false),
+            (Some("bytes=bad"), false),
+            (Some("bytes=1-3"), true),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(range) = range {
+                headers.insert("range", range.parse().unwrap());
+            }
+            if conditional {
+                headers.insert("if-none-match", verified.etag.parse().unwrap());
+            }
+            let head = verified_response(
+                verified.clone(),
+                None,
+                &Method::HEAD,
+                &headers,
+                &limits,
+                permits.acquire(RequestClass::Content).unwrap(),
+            )
+            .await
+            .unwrap();
+            let get = verified_response(
+                verified.clone(),
+                None,
+                &Method::GET,
+                &headers,
+                &limits,
+                permits.acquire(RequestClass::Content).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(head.status(), get.status());
+            assert_eq!(head.headers(), get.headers());
+            assert!(
+                axum::body::to_bytes(head.into_body(), 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn preserves_uploaded_json_content_types() {
         let limits = stream_limits();
         let permits = Admission::new(1);
@@ -6954,6 +7072,7 @@ mod tests {
             let response = verified_response(
                 verified,
                 None,
+                &Method::GET,
                 &HeaderMap::new(),
                 &limits,
                 permits.acquire(RequestClass::Content).unwrap(),
@@ -6984,6 +7103,7 @@ mod tests {
             let response = verified_response(
                 verified,
                 None,
+                &Method::GET,
                 &HeaderMap::new(),
                 &limits,
                 permits.acquire(RequestClass::Content).unwrap(),
@@ -7005,6 +7125,7 @@ mod tests {
         let response = verified_response(
             verified(),
             None,
+            &Method::GET,
             &headers,
             &limits,
             permits.acquire(RequestClass::Content).unwrap(),
@@ -7029,6 +7150,7 @@ mod tests {
         let response = verified_response(
             verified(),
             None,
+            &Method::GET,
             &headers,
             &limits,
             permits.acquire(RequestClass::Content).unwrap(),
@@ -7050,6 +7172,7 @@ mod tests {
         let response = verified_response(
             verified(),
             None,
+            &Method::GET,
             &headers,
             &limits,
             permits.acquire(RequestClass::Content).unwrap(),

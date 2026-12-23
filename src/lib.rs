@@ -682,6 +682,45 @@ impl HttpCacheCounters {
     }
 }
 
+#[derive(Default, PartialEq, Serialize)]
+struct DbRoundTrips {
+    samples: u64,
+    total_us: u64,
+    max_us: u64,
+    errors: u64,
+}
+
+#[derive(Default)]
+struct HttpDbStats {
+    serve_read: parking_lot::Mutex<DbRoundTrips>,
+    publication: parking_lot::Mutex<DbRoundTrips>,
+    chunk_tx_id: parking_lot::Mutex<DbRoundTrips>,
+    chunk_tx_id_busy: AtomicUsize,
+}
+
+// A queueing proxy, not pure wait time: includes transport and scheduling.
+// Each connection has at most one outstanding probe, even during a stall.
+async fn sample_round_trips(
+    store: Option<&database::BlockStore>,
+    samples: &parking_lot::Mutex<DbRoundTrips>,
+) {
+    let Some(store) = store else { return };
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let start = Instant::now();
+        let result = store.round_trip().await;
+        let us = start.elapsed().as_micros() as u64;
+        let mut stats = samples.lock();
+        if result.is_ok() {
+            stats.samples += 1;
+            stats.total_us += us;
+            stats.max_us = stats.max_us.max(us);
+        } else {
+            stats.errors += 1;
+        }
+    }
+}
+
 /// Discovery traffic since the last summary, including requests the old path would have sent.
 #[derive(Default)]
 struct DiscoveryStats {
@@ -701,6 +740,10 @@ pub struct Gateway {
     peers: Arc<peers::PeerState>,
     block_store: Option<Arc<database::BlockStore>>,
     policy_store: Option<Arc<database::BlockStore>>,
+    publication_store: Option<Arc<database::BlockStore>>,
+    chunk_tx_store: Option<Arc<database::BlockStore>>,
+    chunk_tx_slot: Arc<tokio::sync::Semaphore>,
+    http_db_stats: Arc<HttpDbStats>,
     spool_budget: Arc<SpoolBudget>,
     disk_cache: Option<disk_cache::DiskCache>,
     direct_cache: Arc<Mutex<ContentCache>>,
@@ -723,10 +766,27 @@ impl Gateway {
     pub(crate) fn take_http_cache_stats(&self) -> Option<serde_json::Value> {
         let content = std::mem::take(&mut *self.content_cache_stats.0.lock());
         let chunk = std::mem::take(&mut *self.chunk_cache_stats.0.lock());
-        if content == CacheOutcomes::default() && chunk == CacheOutcomes::default() {
+        let db = &self.http_db_stats;
+        let serve_read = std::mem::take(&mut *db.serve_read.lock());
+        let publication = std::mem::take(&mut *db.publication.lock());
+        let chunk_tx_id = std::mem::take(&mut *db.chunk_tx_id.lock());
+        let busy = db.chunk_tx_id_busy.swap(0, Ordering::Relaxed);
+        if content == CacheOutcomes::default()
+            && chunk == CacheOutcomes::default()
+            && serve_read == DbRoundTrips::default()
+            && publication == DbRoundTrips::default()
+            && chunk_tx_id == DbRoundTrips::default()
+            && busy == 0
+        {
             return None;
         }
-        Some(serde_json::json!({ "content": content, "chunk": chunk }))
+        Some(serde_json::json!({
+            "content": content, "chunk": chunk,
+            "db_round_trip": {
+                "serve_read": serve_read, "publication": publication, "chunk_tx_id": chunk_tx_id,
+            },
+            "chunk_tx_id_busy": busy,
+        }))
     }
 
     pub fn new(mut config: Config) -> Result<Self> {
@@ -790,6 +850,10 @@ impl Gateway {
             peers,
             block_store: None,
             policy_store: None,
+            publication_store: None,
+            chunk_tx_store: None,
+            chunk_tx_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            http_db_stats: Default::default(),
             disk_cache: None,
             direct_cache: Arc::new(Mutex::new(ContentCache::default())),
             bundle_indexer: None,
@@ -816,6 +880,33 @@ impl Gateway {
         self.block_store = Some(Arc::new(store));
         Ok(self)
     }
+
+    pub(crate) async fn with_serving_connections(mut self) -> Result<Self> {
+        if let Some(store) = &self.block_store {
+            self.chunk_tx_store = Some(Arc::new(store.offset_reader().await?));
+            if self.disk_cache.is_some() {
+                self.publication_store = Some(Arc::new(store.reconnect().await?));
+            }
+        }
+        Ok(self)
+    }
+
+    async fn sample_db_round_trips(&self) {
+        let stats = &self.http_db_stats;
+        tokio::join!(
+            sample_round_trips(self.block_store.as_deref(), &stats.serve_read),
+            sample_round_trips(self.publication_store.as_deref(), &stats.publication),
+            sample_round_trips(self.chunk_tx_store.as_deref(), &stats.chunk_tx_id),
+        );
+    }
+
+    fn cache_publisher(&self) -> Option<&Arc<database::BlockStore>> {
+        // Non-serving gateways keep publication on their own connection.
+        self.publication_store
+            .as_ref()
+            .or(self.block_store.as_ref())
+    }
+
     pub(crate) async fn blocking_reason(
         &self,
         target: &str,
@@ -867,7 +958,7 @@ impl Gateway {
     }
 
     async fn maintain_content_cache(&self) {
-        let (Some(cache), Some(publisher)) = (&self.disk_cache, &self.block_store) else {
+        let (Some(cache), Some(publisher)) = (&self.disk_cache, self.cache_publisher()) else {
             return;
         };
         let mut cursor = disk_cache::EvictionCursor::default();
@@ -1028,7 +1119,7 @@ impl Gateway {
         if !shared::cache_requested() {
             return Ok(());
         }
-        let (Some(cache), Some(store)) = (&self.disk_cache, &self.block_store) else {
+        let (Some(cache), Some(store)) = (&self.disk_cache, self.cache_publisher()) else {
             return Ok(());
         };
         let stream = data.bytes.cached_stream();
@@ -1557,7 +1648,11 @@ impl Gateway {
                                 cache_hit: true,
                             }));
                         }
-                        store.forget_cached_chunk(&entry.hash, entry.start).await?;
+                        self.publication_store
+                            .as_ref()
+                            .unwrap_or(store)
+                            .forget_cached_chunk(&entry.hash, entry.start)
+                            .await?;
                     }
                     Ok::<_, anyhow::Error>(None)
                 })
@@ -1733,7 +1828,7 @@ impl Gateway {
         offset: u128,
         geometry: BlockGeometry,
     ) -> Result<()> {
-        let (Some(cache), Some(store)) = (&self.disk_cache, &self.block_store) else {
+        let (Some(cache), Some(store)) = (&self.disk_cache, self.cache_publisher()) else {
             return Ok(());
         };
         let permit = cache.admission().await?;
@@ -1778,22 +1873,32 @@ impl Gateway {
         offset: u128,
         chunk: &VerifiedChunk,
     ) -> Result<Option<String>> {
-        let Some(store) = &self.block_store else {
+        let Some(store) = &self.chunk_tx_store else {
+            return Ok(None);
+        };
+        let Ok(slot) = Arc::clone(&self.chunk_tx_slot).try_acquire_owned() else {
+            self.http_db_stats
+                .chunk_tx_id_busy
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
         let data_root = decode_fixed::<32>(&chunk.data_root, "chunk data_root")?;
-        // Optional header: keep it well inside the observer's 3s reference probe.
-        tokio::time::timeout(Duration::from_secs(1), async {
+        let size = chunk.data_size;
+        let store = Arc::clone(store);
+        // Dropping the waiter does not cancel SQL. Keep the slot until it finishes.
+        let lookup = tokio::spawn(async move {
+            let _slot = slot;
             let Some((_, block)) = store.block_for_offset(offset).await? else {
                 return Ok(None);
             };
             Ok(store
-                .chunk_transaction_id(&block.hash, &data_root, chunk.data_size)
+                .chunk_transaction_id(&block.hash, &data_root, size)
                 .await?
                 .map(|id| URL_SAFE_NO_PAD.encode(id)))
-        })
-        .await
-        .context("chunk tx id lookup timed out")?
+        });
+        tokio::time::timeout(Duration::from_secs(1), lookup)
+            .await
+            .context("chunk tx id lookup timed out")??
     }
 
     async fn trusted_chunk_anchor(&self, offset: u128) -> Result<Option<(BlockGeometry, u64)>> {
@@ -8908,7 +9013,7 @@ mod cache_tests {
         }
     }
 
-    fn gateway() -> Gateway {
+    pub(super) fn gateway() -> Gateway {
         let mut config = Config::new(
             "http://127.0.0.1:1",
             "http://127.0.0.1:1",
@@ -8942,6 +9047,26 @@ mod cache_tests {
         small_view.content_length = 1;
         cache.insert(small_view, 2, 8);
         assert!(cache.get("slice").is_none());
+    }
+
+    #[tokio::test]
+    async fn serving_without_database_skips_db_connections_and_reports_paths_separately()
+    -> Result<()> {
+        let gateway = gateway().with_serving_connections().await?;
+        assert!(gateway.chunk_tx_store.is_none());
+        assert!(gateway.cache_publisher().is_none());
+        let db = &gateway.http_db_stats;
+        db.serve_read.lock().samples = 3;
+        db.publication.lock().max_us = 17;
+        db.chunk_tx_id.lock().errors = 1;
+        db.chunk_tx_id_busy.fetch_add(2, Ordering::Relaxed);
+        let stats = gateway.clone().take_http_cache_stats().unwrap();
+        assert_eq!(stats["db_round_trip"]["serve_read"]["samples"], 3);
+        assert_eq!(stats["db_round_trip"]["publication"]["max_us"], 17);
+        assert_eq!(stats["db_round_trip"]["chunk_tx_id"]["errors"], 1);
+        assert_eq!(stats["chunk_tx_id_busy"], 2);
+        assert!(gateway.take_http_cache_stats().is_none());
+        Ok(())
     }
 
     #[tokio::test]
