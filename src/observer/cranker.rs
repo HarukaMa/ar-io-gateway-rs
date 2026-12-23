@@ -34,6 +34,33 @@ use tokio::{
 
 const DEFAULT_CU: u32 = 400_000;
 const LIFECYCLE_CU: u32 = 1_000_000;
+const SLOT_HASHES: &str = "SysvarS1otHashes111111111111111111111111111";
+const SYSVAR_OWNER: Pubkey = Pubkey::from_str_const("Sysvar1111111111111111111111111111111111111");
+
+fn newest_slot_hash(data: &[u8], context: u64) -> Result<u64> {
+    // SlotHashes is a newest-first bincode Vec<(u64, Hash)>.
+    ensure!(data.len() >= 8, "missing SlotHashes count");
+    let count = u64::from_le_bytes(data[..8].try_into()?);
+    ensure!(
+        (1..=512).contains(&count) && data.len() == 8 + count as usize * 40,
+        "invalid SlotHashes count or length"
+    );
+    let mut previous = context;
+    for entry in data[8..].chunks_exact(40) {
+        let slot = u64::from_le_bytes(entry[..8].try_into()?);
+        ensure!(slot < previous, "invalid SlotHashes slot order");
+        previous = slot;
+    }
+    Ok(u64::from_le_bytes(data[8..16].try_into()?))
+}
+
+fn stale_lookup_slot(value: &Value, slot: u64) -> bool {
+    let message = format!("Program log: {slot} is not a recent slot");
+    value["err"]["InstructionError"] == json!([2, "InvalidInstructionData"])
+        && value["logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|log| log == &message))
+}
 
 fn simulated_units(value: &Value, max_cu: u32) -> Result<u32> {
     let err = value.get("err").context("missing simulation result")?;
@@ -545,6 +572,20 @@ impl EpochCranker {
         max_cu: u32,
         tables: &[AddressTableLookupInput],
     ) -> Result<Confirmed> {
+        let value = self
+            .simulate_batch(&mut instructions, max_cu, tables, None)
+            .await?;
+        self.submit_simulated(instructions, max_cu, tables, &value)
+            .await
+    }
+
+    async fn simulate_batch(
+        &self,
+        instructions: &mut Vec<Instruction>,
+        max_cu: u32,
+        tables: &[AddressTableLookupInput],
+        min_slot: Option<u64>,
+    ) -> Result<Value> {
         let price = self.priority_fee().await;
         instructions.splice(
             ..0,
@@ -554,18 +595,41 @@ impl EpochCranker {
             ],
         );
         // The RPC replaces this placeholder blockhash before simulation.
-        let simulation = compile_and_sign_v0_tx(&self.signer, [0; 32], &instructions, tables)?;
-        let result: Value = self
+        let simulation = compile_and_sign_v0_tx(&self.signer, [0; 32], instructions, tables)?;
+        let mut config =
+            json!({"encoding":"base64","sigVerify":false,"replaceRecentBlockhash":true});
+        if let Some(slot) = min_slot {
+            config["minContextSlot"] = json!(slot);
+        }
+        let mut result: Value = self
             .rpc
             .rpc(
                 "simulateTransaction",
-                json!([
-                    STANDARD.encode(simulation),
-                    {"encoding":"base64","sigVerify":false,"replaceRecentBlockhash":true}
-                ]),
+                json!([STANDARD.encode(simulation), config]),
             )
             .await?;
-        instructions[0] = set_compute_unit_limit(simulated_units(&result["value"], max_cu)?);
+        if let Some(slot) = min_slot {
+            ensure!(
+                result["context"]["slot"]
+                    .as_u64()
+                    .is_some_and(|s| s >= slot),
+                "simulation behind SlotHashes context"
+            );
+        }
+        result
+            .get_mut("value")
+            .context("missing simulation result")
+            .map(Value::take)
+    }
+
+    async fn submit_simulated(
+        &self,
+        mut instructions: Vec<Instruction>,
+        max_cu: u32,
+        tables: &[AddressTableLookupInput],
+        value: &Value,
+    ) -> Result<Confirmed> {
+        instructions[0] = set_compute_unit_limit(simulated_units(value, max_cu)?);
         let latest: Value = self
             .rpc
             .rpc("getLatestBlockhash", json!([{"commitment":"confirmed"}]))
@@ -706,11 +770,47 @@ impl EpochCranker {
             .await
     }
 
-    async fn create_table(&self, addresses: Vec<Pubkey>) -> Result<AddressTableLookupInput> {
-        let slot = self.slot("finalized").await?;
-        let table_key = lookup_table_pda(&self.payer, slot)?.0;
-        self.send(ix_create_lookup_table(self.payer, slot)?, 60000)
+    async fn recent_lookup_slot(&self) -> Result<(u64, u64)> {
+        #[derive(Deserialize)]
+        struct ContextSlot {
+            slot: u64,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            context: ContextSlot,
+            value: EncodedAccount,
+        }
+        let reply: Reply = self
+            .rpc
+            .rpc(
+                "getAccountInfo",
+                json!([SLOT_HASHES, {"encoding":"base64","commitment":"finalized"}]),
+            )
             .await?;
+        let info = reply.value.decode()?;
+        ensure!(info.owner == SYSVAR_OWNER, "wrong SlotHashes owner");
+        let context = reply.context.slot;
+        Ok((newest_slot_hash(&info.data, context)?, context))
+    }
+
+    async fn create_table(&self, addresses: Vec<Pubkey>) -> Result<AddressTableLookupInput> {
+        let mut retried = false;
+        let table_key = loop {
+            let (slot, context) = self.recent_lookup_slot().await?;
+            let ix = ix_create_lookup_table(self.payer, slot)?;
+            let table_key = ix.accounts[0].pubkey;
+            let mut instructions = vec![ix];
+            let value = self
+                .simulate_batch(&mut instructions, 60000, &[], Some(context))
+                .await?;
+            if !retried && stale_lookup_slot(&value, slot) {
+                retried = true;
+                continue;
+            }
+            self.submit_simulated(instructions, 60000, &[], &value)
+                .await?;
+            break table_key;
+        };
         for batch in addresses.chunks(20) {
             self.send(ix_extend_lookup_table(self.payer, table_key, batch)?, 60000)
                 .await?;
@@ -1915,6 +2015,9 @@ mod tests {
     struct Mock {
         accounts: BTreeMap<Pubkey, Vec<u8>>,
         txs: Vec<Vec<u8>>,
+        slot_hashes: VecDeque<Value>,
+        simulations: VecDeque<Value>,
+        attempts: Vec<(u64, Vec<u8>)>,
         lookups: Vec<u8>,
         advance: bool,
         reject_once: bool,
@@ -1922,6 +2025,22 @@ mod tests {
     type Shared = Arc<Mutex<Mock>>;
     fn encoded(owner: Pubkey, raw: &[u8]) -> Value {
         json!({"owner":owner.to_string(),"executable":false,"data":[STANDARD.encode(raw),"base64"]})
+    }
+
+    fn slot_hashes(context: u64, slot: u64) -> Value {
+        let mut data = 2u64.to_le_bytes().to_vec();
+        for s in [slot, slot - 3] {
+            data.extend_from_slice(&s.to_le_bytes());
+            data.extend_from_slice(&[1; 32]);
+        }
+        json!({"context":{"slot":context},"value":encoded(SYSVAR_OWNER,&data)})
+    }
+
+    fn stale_simulation(context: u64, slot: u64) -> Value {
+        json!({"context":{"slot":context},"value":{
+            "err":{"InstructionError":[2,"InvalidInstructionData"]},
+            "logs":[format!("Program log: {slot} is not a recent slot")]
+        }})
     }
 
     fn account(m: &Mock, key: &Value) -> Value {
@@ -1946,6 +2065,12 @@ mod tests {
         let mut m = state.lock();
         let p = &req["params"];
         let result = match req["method"].as_str().unwrap() {
+            "getAccountInfo" if p[0] == SLOT_HASHES => {
+                assert_eq!(p[1], json!({"encoding":"base64","commitment":"finalized"}));
+                m.slot_hashes
+                    .pop_front()
+                    .unwrap_or_else(|| slot_hashes(126, 123))
+            }
             "getAccountInfo" => json!({"value":account(&m,&p[0])}),
             "getMultipleAccounts" => {
                 json!({"value":p[0].as_array().unwrap().iter().map(|k|account(&m,k)).collect::<Vec<_>>()})
@@ -1967,6 +2092,15 @@ mod tests {
                 assert_eq!(p[1]["encoding"], "base64");
                 assert_eq!(p[1]["sigVerify"], false);
                 assert_eq!(p[1]["replaceRecentBlockhash"], true);
+                if let Some(context) = p[1]["minContextSlot"].as_u64() {
+                    let wire = STANDARD.decode(p[0].as_str().unwrap()).unwrap();
+                    m.attempts.push((context, wire));
+                    if let Some(result) = m.simulations.pop_front() {
+                        return Json(json!({"result":result}));
+                    }
+                    return Json(json!({"result":{"context":{"slot":context},
+                        "value":{"err":null,"unitsConsumed":20000}}}));
+                }
                 json!({"value":{"err":null,"unitsConsumed":100000}})
             }
             "getLatestBlockhash" => {
@@ -2115,6 +2249,96 @@ mod tests {
         state.lock().accounts.insert(key, epoch(7, 0));
         worker.cycle().await?;
         assert_eq!(state.lock().txs.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lookup_table_refreshes_stale_slot_before_sending() -> Result<()> {
+        let (state, worker) = fixture().await?;
+        {
+            let mut m = state.lock();
+            m.slot_hashes.push_back(slot_hashes(118, 111));
+            m.simulations.push_back(stale_simulation(118, 111));
+        }
+        let table = worker.create_table(vec![worker.payer]).await?;
+        assert_eq!(table.table_key, lookup_table_pda(&worker.payer, 123)?.0);
+        let wire = |slot, units, hash| {
+            compile_and_sign_v0_tx(
+                &worker.signer,
+                hash,
+                &[
+                    set_compute_unit_limit(units),
+                    set_compute_unit_price(worker.cfg.priority_fee_micro_lamports),
+                    ix_create_lookup_table(worker.payer, slot)?,
+                ],
+                &[],
+            )
+        };
+        let m = state.lock();
+        assert_eq!(
+            m.attempts,
+            [
+                (118, wire(111, 60000, [0; 32])?),
+                (126, wire(123, 60000, [0; 32])?)
+            ]
+        );
+        assert_eq!(m.txs.len(), 2);
+        assert_eq!(m.txs[0], wire(123, 24000, [3; 32])?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lookup_table_retries_only_matching_slot_once() -> Result<()> {
+        for (result, attempts, expected) in [
+            (
+                json!({"context":{"slot":126},"value":{"err":"BlockhashNotFound"}}),
+                1,
+                "BlockhashNotFound",
+            ),
+            (stale_simulation(126, 122), 1, "InvalidInstructionData"),
+            (stale_simulation(126, 123), 2, "123 is not a recent slot"),
+            (
+                json!({"context":{"slot":125},"value":{"err":null}}),
+                1,
+                "behind SlotHashes",
+            ),
+        ] {
+            let (state, worker) = fixture().await?;
+            state.lock().simulations.extend([result.clone(), result]);
+            let err = worker.create_table(vec![]).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            let m = state.lock();
+            assert_eq!(m.attempts.len(), attempts);
+            assert!(m.txs.is_empty());
+        }
+        let (state, worker) = fixture().await?;
+        state.lock().reject_once = true;
+        assert!(worker.create_table(vec![]).await.is_err());
+        assert_eq!(state.lock().txs.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lookup_table_rejects_invalid_slot_hashes() -> Result<()> {
+        let (state, worker) = fixture().await?;
+        let mut wrong_owner = slot_hashes(126, 123);
+        wrong_owner["value"]["owner"] = json!(ALT_PROGRAM_ID.to_string());
+        let mut wrong_encoding = slot_hashes(126, 123);
+        wrong_encoding["value"]["data"][1] = json!("base58");
+        for reply in [wrong_owner, wrong_encoding, slot_hashes(126, 126)] {
+            state.lock().slot_hashes.push_back(reply);
+            assert!(worker.create_table(vec![]).await.is_err());
+        }
+        let mut reply = slot_hashes(126, 123);
+        for (count, len) in [(0u64, 8), (1, 47), (1, 49), (513, 8 + 513 * 40)] {
+            let mut data = count.to_le_bytes().to_vec();
+            data.resize(len, 0);
+            reply["value"] = encoded(SYSVAR_OWNER, &data);
+            state.lock().slot_hashes.push_back(reply.clone());
+            assert!(worker.create_table(vec![]).await.is_err());
+        }
+        assert!(state.lock().attempts.is_empty());
+        assert!(state.lock().txs.is_empty());
         Ok(())
     }
 
