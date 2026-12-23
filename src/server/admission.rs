@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    hash::Hash,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -7,11 +9,12 @@ use axum::{http::StatusCode, response::Response};
 use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast},
     time::{MissedTickBehavior, interval},
 };
 
 use super::error_response;
+use crate::{ChunkResponse, Gateway, RetrievalFailure, VerifiedData};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RequestClass {
@@ -47,6 +50,12 @@ struct ClassStats {
     occupancy: Occupancy,
     admitted: u64,
     rejected_shared: u64,
+    retrieval_callers: u64,
+    retrieval_joins: u64,
+    followers: Occupancy,
+    unique_retrievals: Occupancy,
+    detached_succeeded: u64,
+    detached_failed: u64,
     retained: Occupancy,
     retained_started: u64,
     retained_released: u64,
@@ -57,6 +66,8 @@ impl ClassStats {
     fn next_period(&self) -> Self {
         Self {
             occupancy: self.occupancy.next_period(),
+            followers: self.followers.next_period(),
+            unique_retrievals: self.unique_retrievals.next_period(),
             retained: self.retained.next_period(),
             ..Self::default()
         }
@@ -110,6 +121,8 @@ pub(super) struct Admission {
     pub(super) shared: Arc<Semaphore>,
     pub(super) chunks: Arc<Semaphore>,
     stats: Arc<Mutex<Stats>>,
+    pub(super) content_work: Flights<String, VerifiedData>,
+    pub(super) chunk_work: Flights<u128, ChunkResponse>,
 }
 
 impl Admission {
@@ -121,6 +134,8 @@ impl Admission {
             shared: Arc::new(Semaphore::new(limit)),
             chunks: Arc::new(Semaphore::new(chunk_limit)),
             stats: Arc::default(),
+            content_work: Flights::default(),
+            chunk_work: Flights::default(),
         }
     }
 
@@ -166,7 +181,7 @@ impl Admission {
         }))
     }
 
-    pub(super) async fn log_periods(&self) {
+    pub(super) async fn log_periods(&self, gateway: &Gateway) {
         let mut ticks = interval(Duration::from_secs(30));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ticks.tick().await;
@@ -178,8 +193,109 @@ impl Admission {
                 eprintln!("http admission: {snapshot}");
             }
             start = now;
+            if let Some(stats) = gateway.take_http_cache_stats() {
+                eprintln!("http cache: {stats}");
+            }
         }
     }
+}
+
+type Outcome<T> = Result<T, RetrievalFailure>;
+type Flights<K, T> = Arc<Mutex<HashMap<K, broadcast::Sender<Outcome<T>>>>>;
+
+struct Leader<K: Eq + Hash, T> {
+    flights: Flights<K, T>,
+    key: K,
+    permit: Option<RequestPermit>,
+}
+
+impl<K: Eq + Hash, T> Leader<K, T> {
+    fn finish(&mut self, success: bool) -> (broadcast::Sender<Outcome<T>>, RequestPermit) {
+        let sender = self.flights.lock().remove(&self.key).unwrap();
+        let permit = self.permit.take().unwrap();
+        {
+            let mut stats = permit.stats.lock();
+            let counters = stats.class(permit.class);
+            counters.unique_retrievals.current -= 1;
+            if success {
+                counters.detached_succeeded += 1;
+            } else {
+                counters.detached_failed += 1;
+            }
+        }
+        (sender, permit)
+    }
+}
+
+impl<K: Eq + Hash, T> Drop for Leader<K, T> {
+    fn drop(&mut self) {
+        if self.permit.is_some() {
+            // A panic or task shutdown closes the channel and wakes all followers.
+            self.finish(false);
+        }
+    }
+}
+
+struct Follower<'a>(&'a RequestPermit);
+
+impl Drop for Follower<'_> {
+    fn drop(&mut self) {
+        self.0.stats.lock().class(self.0.class).followers.current -= 1;
+    }
+}
+
+// Only a leader transfers its permit to detached work. Each follower waits in
+// its handler and keeps its own permit for the response, or drops it on cancel.
+pub(super) async fn run_detached<K, T>(
+    flights: &Flights<K, T>,
+    key: K,
+    mut permit: RequestPermit,
+    work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> anyhow::Result<(anyhow::Result<T>, RequestPermit)>
+where
+    K: Eq + Hash + Clone + Send + 'static,
+    T: Clone + Send + 'static,
+{
+    let follower = {
+        let mut flights = flights.lock();
+        let mut stats = permit.stats.lock();
+        let counters = stats.class(permit.class);
+        counters.retrieval_callers += 1;
+        if let Some(sender) = flights.get(&key) {
+            counters.retrieval_joins += 1;
+            counters.followers.enter();
+            Some(sender.subscribe())
+        } else {
+            counters.unique_retrievals.enter();
+            flights.insert(key.clone(), broadcast::Sender::new(1));
+            None
+        }
+    };
+    if let Some(mut receiver) = follower {
+        let waiting = Follower(&permit);
+        drop(work);
+        let result = receiver.recv().await?;
+        drop(waiting);
+        return Ok((result.map_err(Into::into), permit));
+    }
+
+    let handler = permit.watch_handler();
+    let mut leader = Leader {
+        flights: flights.clone(),
+        key,
+        permit: Some(permit),
+    };
+    let task = tokio::spawn(async move {
+        let result = work.await;
+        let (sender, permit) = leader.finish(result.is_ok());
+        if sender.receiver_count() == 0 {
+            return (result, permit);
+        }
+        let shared = result.map_err(RetrievalFailure::from);
+        let _ = sender.send(shared.clone());
+        (shared.map_err(anyhow::Error::from), permit)
+    });
+    Ok(handler.join(task).await?)
 }
 
 #[derive(Debug)]
@@ -300,6 +416,49 @@ mod tests {
         assert_eq!(stats["chunk"]["peak"], 0);
         assert_eq!(stats["rejected_chunk_cap"], 0);
         assert!(admission.snapshot(period).is_none());
+    }
+
+    #[tokio::test]
+    async fn flights_isolate_keys_and_retry_after_failure_or_panic() {
+        let admission = Admission::new(3);
+        let flights: Flights<u8, u8> = Default::default();
+        let permit = || admission.acquire(RequestClass::Content).unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(run_detached(&flights, 1, permit(), async move {
+            wait.await.unwrap();
+            Err(crate::UnconfirmedNotFound.into())
+        }));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let mut follower = Box::pin(run_detached(&flights, 1, permit(), async {
+            panic!("duplicate retrieval")
+        }));
+        assert!(futures_util::poll!(follower.as_mut()).is_pending());
+        let other = run_detached(&flights, 2, permit(), async { Ok(2) }).await;
+        assert_eq!(other.unwrap().0.unwrap(), 2);
+        release.send(()).unwrap();
+        for outcome in [first.await, follower.await] {
+            let error = outcome.unwrap().0.unwrap_err();
+            assert!(error.is::<crate::UnconfirmedNotFound>());
+        }
+
+        let mut panic = Box::pin(run_detached(&flights, 1, permit(), async {
+            panic!("leader failed")
+        }));
+        assert!(futures_util::poll!(panic.as_mut()).is_pending());
+        let mut follower = Box::pin(run_detached(&flights, 1, permit(), async { Ok(0) }));
+        assert!(futures_util::poll!(follower.as_mut()).is_pending());
+        assert!(panic.await.is_err());
+        assert!(follower.await.is_err());
+        let retry = run_detached(&flights, 1, permit(), async { Ok(3) }).await;
+        assert_eq!(retry.unwrap().0.unwrap(), 3);
+        assert!(flights.lock().is_empty());
+        let snapshot = admission.snapshot(Duration::ZERO).unwrap();
+        let content = &snapshot["stats"]["content"];
+        assert_eq!(content["unique_retrievals"]["peak"], 2);
+        assert_eq!(content["unique_retrievals"]["current"], 0);
+        assert_eq!(content["detached_failed"], 2);
+        assert_eq!(content["detached_succeeded"], 2);
+        assert_eq!(content["current"], 0);
     }
 
     #[tokio::test]

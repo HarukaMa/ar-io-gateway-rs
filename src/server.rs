@@ -620,7 +620,12 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
     });
     let mut refresh_tasks = JoinSet::new();
     let admission_state = state.clone();
-    refresh_tasks.spawn(async move { admission_state.admission.log_periods().await });
+    refresh_tasks.spawn(async move {
+        admission_state
+            .admission
+            .log_periods(&admission_state.gateway)
+            .await
+    });
     let node_state = state.clone();
     refresh_tasks.spawn(async move {
         let mut ticks = interval(Duration::from_secs(10 * 60));
@@ -2113,7 +2118,7 @@ async fn serve_chunk_response(
     method: &Method,
     uri: &Uri,
 ) -> Response {
-    let mut permit = match state.admission.acquire(RequestClass::Chunk) {
+    let permit = match state.admission.acquire(RequestClass::Chunk) {
         Ok(permit) => permit,
         Err(response) => return retryable_chunk_response(response),
     };
@@ -2124,21 +2129,20 @@ async fn serve_chunk_response(
         return error_response(StatusCode::BAD_REQUEST, "Invalid offset");
     };
     let gateway = state.gateway.clone();
-    // Keep admission slots until retrieval finishes, even if the client disconnects.
-    let handler = permit.watch_handler();
-    let retrieval = tokio::spawn(crate::HTTP_CACHE_LOOKUP.scope((), async move {
-        let result = gateway.retrieve_chunk(offset).await;
-        (result, permit)
-    }));
-    let (result, permit) = match handler.join(retrieval).await {
-        Ok(result) => result,
-        Err(error) => {
-            return retryable_chunk_response(upstream_error_response(
-                "chunk retrieval task failed",
-                error.into(),
-            ));
-        }
-    };
+    let work =
+        crate::HTTP_CACHE_LOOKUP.scope((), async move { gateway.retrieve_chunk(offset).await });
+    let (result, permit) =
+        match admission::run_detached(&state.admission.chunk_work, offset, permit, Box::pin(work))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return retryable_chunk_response(upstream_error_response(
+                    "chunk retrieval task failed",
+                    error,
+                ));
+            }
+        };
     match result {
         Ok(Some(chunk)) => {
             let tx_id = if raw {
@@ -2271,25 +2275,27 @@ async fn serve_raw(
 async fn retrieve_detached(
     state: &AppState,
     id: &str,
-    mut permit: RequestPermit,
+    permit: RequestPermit,
 ) -> Result<(VerifiedData, RequestPermit), Response> {
     let gateway = state.gateway.clone();
     let key = id.to_owned();
-    let handler = permit.watch_handler();
-    let retrieval = tokio::spawn(profiling::scope(
+    let work = profiling::scope(
         profiling::current(),
         crate::HTTP_CACHE_LOOKUP.scope((), async move {
-            let result = measure(Stage::Retrieval, gateway.retrieve(&key)).await;
-            (result, permit)
+            measure(Stage::Retrieval, gateway.retrieve(&key)).await
         }),
-    ));
-    match handler.join(retrieval).await {
+    );
+    match admission::run_detached(
+        &state.admission.content_work,
+        id.to_owned(),
+        permit,
+        Box::pin(work),
+    )
+    .await
+    {
         Ok((Ok(verified), permit)) => Ok((verified, permit)),
         Ok((Err(error), _)) => Err(retrieval_error_response(id, error)),
-        Err(error) => Err(upstream_error_response(
-            "retrieval task failed",
-            error.into(),
-        )),
+        Err(error) => Err(upstream_error_response("retrieval task failed", error)),
     }
 }
 
@@ -5369,10 +5375,10 @@ mod tests {
                 &upstream_url,
                 ARNS_PROGRAM,
                 ANT_PROGRAM,
-                2,
+                18,
             )
             .unwrap(),
-            admission: Admission::new(2),
+            admission: Admission::new(18),
             diagnostic_permits: Semaphore::new(1),
             started_at: Instant::now(),
             indexing_status: Mutex::new(serde_json::Value::Null),
@@ -5396,10 +5402,33 @@ mod tests {
             .unwrap();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
+        let headers = HeaderMap::new();
+        let uri = Uri::from_static("/chunk-data/01001");
+        let method = Method::GET;
+        let duplicate = || {
+            Box::pin(serve_chunk_response(
+                &state, "01001", &headers, true, &method, &uri,
+            ))
+        };
+        for _ in 0..8 {
+            let mut wave: Vec<_> = (0..8).map(|_| duplicate()).collect();
+            for request in &mut wave {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+            }
+            assert_eq!(state.admission.chunks.available_permits(), 0);
+            drop(wave);
+            assert_eq!(state.admission.chunks.available_permits(), 8);
+        }
         let snapshot = state.admission.snapshot(Duration::ZERO).unwrap();
         let chunk = &snapshot["stats"]["chunk"];
         assert_eq!(chunk["retained_started"], 1);
         assert_eq!(chunk["retained"]["current"], 1);
+        assert_eq!(chunk["retrieval_callers"], 65);
+        assert_eq!(chunk["retrieval_joins"], 64);
+        assert_eq!(chunk["unique_retrievals"]["current"], 1);
+        assert_eq!(chunk["followers"]["peak"], 8);
+        assert_eq!(chunk["followers"]["current"], 0);
+        let other_slots = state.admission.chunks.try_acquire_many(8).unwrap();
 
         let app = Router::new()
             .route("/chunk/{offset}", get(serve_chunk))
@@ -5428,6 +5457,9 @@ mod tests {
         assert_eq!(snapshot["stats"]["rejected_chunk_cap"], 1);
         let chunk = &snapshot["stats"]["chunk"];
         assert_eq!(chunk["retained"]["current"], 0);
+        assert_eq!(chunk["detached_succeeded"], 1);
+        assert_eq!(chunk["unique_retrievals"]["current"], 0);
+        drop(other_slots);
         assert_eq!(chunk["retained"]["peak"], 1);
         assert_eq!(chunk["retained_released"], 1);
         assert!(chunk["released_retention_us"].as_u64().unwrap() > 0);
@@ -5526,9 +5558,28 @@ mod tests {
             .unwrap();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
+        for _ in 0..16 {
+            let mut duplicate = Box::pin(request(state.clone()));
+            assert!(futures_util::poll!(duplicate.as_mut()).is_pending());
+            drop(duplicate);
+            assert_eq!(state.admission.shared.available_permits(), 1);
+        }
+        let mut live = Box::pin(request(state.clone()));
+        assert!(futures_util::poll!(live.as_mut()).is_pending());
         let snapshot = state.admission.snapshot(Duration::ZERO).unwrap();
         assert_eq!(snapshot["stats"]["content"]["retained"]["current"], 1);
+        assert_eq!(snapshot["stats"]["content"]["retrieval_joins"], 17);
+        assert_eq!(snapshot["stats"]["content"]["followers"]["current"], 1);
         release.notify_one();
+        let response = live.await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let spare = tokio::time::timeout(Duration::from_secs(5), state.admission.shared.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.admission.shared.available_permits(), 0);
+        drop(response);
+        drop(spare);
         let idle = tokio::time::timeout(
             Duration::from_secs(5),
             state.admission.shared.acquire_many(2),

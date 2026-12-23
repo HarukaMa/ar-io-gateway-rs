@@ -642,6 +642,46 @@ impl ContentCache {
     }
 }
 
+#[derive(Default, PartialEq, Serialize)]
+struct CacheOutcomes {
+    memory_hits: u64,
+    disk_hits: u64,
+    publication_ok: u64,
+    publication_skipped: u64,
+    publication_errors: u64,
+}
+
+#[derive(Clone, Default)]
+struct HttpCacheCounters(Arc<parking_lot::Mutex<CacheOutcomes>>);
+
+impl HttpCacheCounters {
+    fn record(&self, update: impl FnOnce(&mut CacheOutcomes)) {
+        if HTTP_CACHE_LOOKUP.try_with(|_| ()).is_ok() {
+            update(&mut self.0.lock());
+        }
+    }
+
+    fn publish(
+        &self,
+        publication: impl Future<Output = Result<bool>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        // Capture the caller's scope; publication can outlive its waiter.
+        let counters = HTTP_CACHE_LOOKUP.try_with(|_| self.clone()).ok();
+        tokio::spawn(async move {
+            let result = publication.await;
+            if let Some(counters) = counters {
+                let mut stats = counters.0.lock();
+                match &result {
+                    Ok(true) => stats.publication_ok += 1,
+                    Ok(false) => stats.publication_skipped += 1,
+                    Err(_) => stats.publication_errors += 1,
+                }
+            }
+            result.map(|_| ())
+        })
+    }
+}
+
 /// Discovery traffic since the last summary, including requests the old path would have sent.
 #[derive(Default)]
 struct DiscoveryStats {
@@ -656,6 +696,8 @@ pub struct Gateway {
     config: Config,
     client: Client,
     cache: Arc<Mutex<ContentCache>>,
+    content_cache_stats: HttpCacheCounters,
+    chunk_cache_stats: HttpCacheCounters,
     peers: Arc<peers::PeerState>,
     block_store: Option<Arc<database::BlockStore>>,
     policy_store: Option<Arc<database::BlockStore>>,
@@ -678,6 +720,15 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    pub(crate) fn take_http_cache_stats(&self) -> Option<serde_json::Value> {
+        let content = std::mem::take(&mut *self.content_cache_stats.0.lock());
+        let chunk = std::mem::take(&mut *self.chunk_cache_stats.0.lock());
+        if content == CacheOutcomes::default() && chunk == CacheOutcomes::default() {
+            return None;
+        }
+        Some(serde_json::json!({ "content": content, "chunk": chunk }))
+    }
+
     pub fn new(mut config: Config) -> Result<Self> {
         ensure!(
             config.max_data_size > 0,
@@ -731,6 +782,8 @@ impl Gateway {
             config,
             client,
             cache: Arc::new(Mutex::new(ContentCache::default())),
+            content_cache_stats: Default::default(),
+            chunk_cache_stats: Default::default(),
             chunk_cache: Arc::new(Mutex::new(ChunkCache::default())),
             manifest_cache: Default::default(),
             chunk_flights: Default::default(),
@@ -957,6 +1010,13 @@ impl Gateway {
         }
         .await;
         cache.record_lookup(HTTP_CACHE_LOOKUP.try_with(|_| ()).is_ok(), &result);
+        // Stream descriptors and range coverage don't establish a verified byte hit.
+        if let Ok(Some((data, _))) = &result
+            && data.bytes.is_materialized()
+        {
+            self.content_cache_stats
+                .record(|stats| stats.disk_hits += 1);
+        }
         result
     }
 
@@ -999,32 +1059,32 @@ impl Gateway {
             .block_hash
             .context("verified content has no block hash")?;
         let limits = (self.config.cache_max_entries, self.config.cache_max_bytes);
-        tokio::spawn(async move {
-            let _permit = permit;
-            let Some(_publication) = cache.publication_guard() else {
-                return Ok(());
-            };
-            let inline = entry.stream.is_none();
-            if inline {
-                if cache.store(&bytes, digest).await?.is_none() {
-                    return Ok(());
+        self.content_cache_stats
+            .publish(async move {
+                let _permit = permit;
+                let Some(_publication) = cache.publication_guard() else {
+                    return Ok(false);
+                };
+                let inline = entry.stream.is_none();
+                if inline {
+                    if cache.store(&bytes, digest).await?.is_none() {
+                        return Ok(false);
+                    }
+                    store.register_cache_blob(&digest, bytes.len()).await?;
                 }
-                store.register_cache_blob(&digest, bytes.len()).await?;
-            }
-            store
-                .cache_content(
-                    &decode_fixed::<32>(&entry.id, "data ID")?,
-                    entry.block_height,
-                    &block_hash,
-                    &metadata,
-                    inline.then_some(digest.as_slice()),
-                    limits,
-                )
-                .await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("cache metadata publication task failed")?
+                store
+                    .cache_content(
+                        &decode_fixed::<32>(&entry.id, "data ID")?,
+                        entry.block_height,
+                        &block_hash,
+                        &metadata,
+                        inline.then_some(digest.as_slice()),
+                        limits,
+                    )
+                    .await
+            })
+            .await
+            .context("cache metadata publication task failed")?
     }
 
     pub async fn retrieve(&self, id: &str) -> Result<VerifiedData> {
@@ -1191,6 +1251,8 @@ impl Gateway {
                             )?);
                         }
                     }
+                    self.content_cache_stats
+                        .record(|stats| stats.memory_hits += 1);
                     return Ok(data);
                 }
                 let mut state = cache.lock().unwrap();
@@ -1293,6 +1355,8 @@ impl Gateway {
                 if let Some(cache) = &self.disk_cache {
                     cache.touch(hash);
                 }
+                self.chunk_cache_stats
+                    .record(|stats| stats.memory_hits += 1);
                 return Ok(Some((chunk, true)));
             }
             let mut cache = self.chunk_cache.lock().unwrap();
@@ -1503,7 +1567,10 @@ impl Gateway {
                 });
             cache.record_lookup(shared::cache_requested(), &cached);
             match cached {
-                Ok(Some(chunk)) => return Ok(Some(chunk)),
+                Ok(Some(chunk)) => {
+                    self.chunk_cache_stats.record(|stats| stats.disk_hits += 1);
+                    return Ok(Some(chunk));
+                }
                 Err(error) => eprintln!("chunk cache lookup failed: {error:#}"),
                 _ => {}
             }
@@ -1673,35 +1740,37 @@ impl Gateway {
         let cache = cache.clone();
         let store = Arc::clone(store);
         let fetched = fetched.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let Some(_publication) = cache.publication_guard() else {
-                return Ok(());
-            };
-            let Some((previous, block)) = store.block_for_offset(offset).await? else {
-                return Ok(());
-            };
-            ensure!(
-                block.tx_root.as_slice() == geometry.tx_root
-                    && block.weave_size == geometry.block_weave_size
-                    && previous.weave_size == geometry.previous_weave_size,
-                "cache chunk anchor changed"
-            );
-            let proof = fetched.proof;
-            let bytes = Content::from(proof.bytes.clone());
-            if cache.store(&bytes, proof.data.data_hash).await?.is_none() {
-                return Ok(());
-            }
-            store
-                .register_cache_blob(&proof.data.data_hash, proof.bytes.len())
-                .await?;
-            store
-                .cache_chunk(&block, &proof, &fetched.source_host)
-                .await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("chunk cache publication task failed")?
+        self.chunk_cache_stats
+            .publish(async move {
+                let _permit = permit;
+                let Some(_publication) = cache.publication_guard() else {
+                    return Ok(false);
+                };
+                let Some((previous, block)) = store.block_for_offset(offset).await? else {
+                    return Ok(false);
+                };
+                ensure!(
+                    block.tx_root.as_slice() == geometry.tx_root
+                        && block.weave_size == geometry.block_weave_size
+                        && previous.weave_size == geometry.previous_weave_size,
+                    "cache chunk anchor changed"
+                );
+                let proof = fetched.proof;
+                let bytes = Content::from(proof.bytes.clone());
+                if cache.store(&bytes, proof.data.data_hash).await?.is_none() {
+                    return Ok(false);
+                }
+                store
+                    .register_cache_blob(&proof.data.data_hash, proof.bytes.len())
+                    .await?;
+                store
+                    .cache_chunk(&block, &proof, &fetched.source_host)
+                    .await?;
+                // The chunk API reports successful completion, not rows inserted.
+                Ok(true)
+            })
+            .await
+            .context("chunk cache publication task failed")?
     }
 
     pub(crate) async fn chunk_tx_id(
@@ -8873,6 +8942,49 @@ mod cache_tests {
         small_view.content_length = 1;
         cache.insert(small_view, 2, 8);
         assert!(cache.get("slice").is_none());
+    }
+
+    #[tokio::test]
+    async fn http_cache_stats_count_publication_results_and_only_real_hits() -> Result<()> {
+        let gateway = gateway();
+        let read = || gateway.retrieve_cached(&gateway.cache, "a", true, async { Ok(data("a")) });
+        assert!(!HTTP_CACHE_LOOKUP.scope((), read()).await?.cache_hit);
+        assert!(read().await?.cache_hit);
+        gateway
+            .chunk_cache_stats
+            .publish(async { Ok(true) })
+            .await??;
+        assert!(gateway.take_http_cache_stats().is_none());
+
+        let publication = HTTP_CACHE_LOOKUP
+            .scope((), async {
+                gateway.content_cache_stats.publish(async { Ok(true) })
+            })
+            .await;
+        publication.await??;
+        HTTP_CACHE_LOOKUP
+            .scope((), async {
+                assert!(read().await?.cache_hit);
+                gateway
+                    .chunk_cache_stats
+                    .publish(async { Ok(false) })
+                    .await??;
+                let failed = gateway
+                    .chunk_cache_stats
+                    .publish(async { bail!("write failed") });
+                assert!(failed.await?.is_err());
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        let stats = gateway.clone().take_http_cache_stats().unwrap();
+        assert_eq!(stats["content"]["memory_hits"], 1);
+        assert_eq!(stats["content"]["disk_hits"], 0);
+        assert_eq!(stats["content"]["publication_ok"], 1);
+        assert_eq!(stats["chunk"]["publication_ok"], 0);
+        assert_eq!(stats["chunk"]["publication_errors"], 1);
+        assert_eq!(stats["chunk"]["publication_skipped"], 1);
+        assert!(gateway.take_http_cache_stats().is_none());
+        Ok(())
     }
 
     #[tokio::test]
