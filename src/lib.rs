@@ -364,11 +364,15 @@ impl VerifiedRoot {
     }
 
     fn retained_bytes(&self) -> usize {
-        self.metadata_bytes()
-            .saturating_add(self.data.bytes.persistent_blob().map_or_else(
+        let bytes = if self.data.bytes.is_stream() {
+            self.data.bytes.resident_len()
+        } else {
+            self.data.bytes.persistent_blob().map_or_else(
                 || self.data.bytes.len().max(self.data.bytes.resident_len()),
                 |(_, size, _)| size,
-            ))
+            )
+        };
+        self.metadata_bytes().saturating_add(bytes)
     }
 }
 
@@ -619,8 +623,25 @@ impl ContentCache {
     }
 
     fn insert(&mut self, data: VerifiedData, max_entries: usize, max_bytes: usize) {
+        self.insert_bounded(data, max_entries, max_bytes, false);
+    }
+
+    fn insert_reference(&mut self, data: VerifiedData, max_entries: usize, max_bytes: usize) {
+        self.insert_bounded(data, max_entries, max_bytes, true);
+    }
+
+    fn insert_bounded(
+        &mut self,
+        data: VerifiedData,
+        max_entries: usize,
+        max_bytes: usize,
+        streams: bool,
+    ) {
         let size = data.cache_bytes();
-        if !data.bytes.is_memory() || max_entries == 0 || size > max_bytes || max_bytes == 0 {
+        if max_entries == 0 || max_bytes == 0 || size > max_bytes {
+            return;
+        }
+        if !data.bytes.is_memory() && !(streams && data.bytes.is_stream()) {
             return;
         }
         if let Some((old, _)) = self.entries.remove(&data.id) {
@@ -736,6 +757,7 @@ pub struct Gateway {
     client: Client,
     offsets_client: Client,
     cache: Arc<Mutex<ContentCache>>,
+    reference_cache: Arc<Mutex<ContentCache>>,
     content_cache_stats: HttpCacheCounters,
     chunk_cache_stats: HttpCacheCounters,
     peers: Arc<peers::PeerState>,
@@ -849,6 +871,7 @@ impl Gateway {
             client,
             offsets_client,
             cache: Arc::new(Mutex::new(ContentCache::default())),
+            reference_cache: Arc::new(Mutex::new(ContentCache::default())),
             content_cache_stats: Default::default(),
             chunk_cache_stats: Default::default(),
             chunk_cache: Arc::new(Mutex::new(ChunkCache::default())),
@@ -1255,6 +1278,79 @@ impl Gateway {
         Ok(data)
     }
 
+    // Reference retrieval for observers: proof-backed streams stay unmaterialized so
+    // sampled reads verify only the chunks they touch. Manifests and inline content keep
+    // the full verification path.
+    pub(crate) async fn retrieve_reference(&self, id: &str) -> Result<VerifiedData> {
+        decode_fixed::<32>(id, "data ID")?;
+        if let Some(&(expiry, confirmed)) = self.not_found.lock().unwrap().get(id)
+            && expiry > Instant::now()
+        {
+            self.discovery_stats
+                .negative_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(if confirmed {
+                ContentNotFound.into()
+            } else {
+                UnconfirmedNotFound.into()
+            });
+        }
+        if let Some(mut data) = { self.cache.lock().unwrap().get(id) } {
+            if self.current_anchor(&mut data).await? {
+                return Ok(data);
+            }
+            let mut state = self.cache.lock().unwrap();
+            if let Some((old, _)) = state.entries.remove(id) {
+                state.bytes -= old.cache_bytes();
+            }
+        }
+        let worker = self.clone();
+        let key = id.to_owned();
+        let data = Box::pin(self.retrieve_cached_inner(
+            &self.reference_cache,
+            id,
+            true,
+            true,
+            async move {
+                let id = key.as_str();
+                match worker.retrieve_discovered(id).await {
+                    Ok(Some(data)) => Ok(data),
+                    Ok(None) => worker.fetch_reference(id).await,
+                    Err(discovery_error) => match worker.fetch_reference(id).await {
+                        Ok(data) => Ok(data),
+                        Err(error) if error.is::<ContentNotFound>() => {
+                            if worker.discovery_only_parked(&discovery_error) {
+                                eprintln!("unconfirmed not found for {id}: {discovery_error:#}");
+                                Err(UnconfirmedNotFound.into())
+                            } else {
+                                Err(discovery_error)
+                            }
+                        }
+                        Err(error) => Err(error),
+                    },
+                }
+            },
+        ))
+        .await
+        .inspect_err(|error| {
+            if error.is::<ContentNotFound>() {
+                self.remember_not_found(id, true);
+            } else if error.is::<UnconfirmedNotFound>() {
+                self.remember_not_found(id, false);
+            }
+        })?;
+        if data.content_length == 0 && data.indexing_root.is_none() {
+            return Err(ContentNotFound.into());
+        }
+        if let (Some(indexer), Some(root)) = (&self.bundle_indexer, &data.indexing_root) {
+            match root {
+                IndexingRoot::Complete(root) => indexer.submit(root),
+                IndexingRoot::Partial(root) => indexer.submit_partial(root),
+            }
+        }
+        Ok(data)
+    }
+
     pub(crate) fn log_discovery_stats(&self) {
         let stats = &self.discovery_stats;
         let counts = [
@@ -1335,6 +1431,17 @@ impl Gateway {
         cache_result: bool,
         retrieve: impl Future<Output = Result<VerifiedData>> + Send + 'static,
     ) -> futures_util::future::BoxFuture<'a, Result<VerifiedData>> {
+        self.retrieve_cached_inner(cache, id, cache_result, false, retrieve)
+    }
+
+    fn retrieve_cached_inner<'a>(
+        &'a self,
+        cache: &'a Arc<Mutex<ContentCache>>,
+        id: &'a str,
+        cache_result: bool,
+        cache_streams: bool,
+        retrieve: impl Future<Output = Result<VerifiedData>> + Send + 'static,
+    ) -> futures_util::future::BoxFuture<'a, Result<VerifiedData>> {
         let retrieve: futures_util::future::BoxFuture<'static, _> = Box::pin(retrieve);
         Box::pin(async move {
             let cached = { cache.lock().unwrap().get(id) };
@@ -1369,11 +1476,20 @@ impl Gateway {
                         "content block changed during retrieval"
                     );
                     if cache_result {
-                        cache.lock().unwrap().insert(
-                            data.clone(),
-                            gateway.config.cache_max_entries,
-                            gateway.config.cache_max_bytes,
-                        );
+                        let mut state = cache.lock().unwrap();
+                        if cache_streams {
+                            state.insert_reference(
+                                data.clone(),
+                                gateway.config.cache_max_entries,
+                                gateway.config.cache_max_bytes,
+                            );
+                        } else {
+                            state.insert(
+                                data.clone(),
+                                gateway.config.cache_max_entries,
+                                gateway.config.cache_max_bytes,
+                            );
+                        }
                     }
                     Ok(data)
                 }
@@ -2493,6 +2609,51 @@ impl Gateway {
             indexer.submit(&root);
         }
         Ok(root)
+    }
+
+    async fn fetch_reference(&self, id: &str) -> Result<VerifiedData> {
+        let root = self.authenticate_root(id).await?;
+        checked_data_size(root.bytes.len() as u128, self.config.max_data_size)?;
+        let content_type = content_type(&root.tags)?;
+        if root.bytes.is_stream() && !crate::server::is_manifest_content_type(&content_type) {
+            return Ok(VerifiedData {
+                content_length: root.bytes.len(),
+                bytes: root.bytes,
+                cache_hit: false,
+                id: root.id,
+                block_height: root.block_height,
+                block_hash: Some(root.block_hash),
+                stable_anchor: root.stable_anchor,
+                content_type,
+                content_encoding: root.content_encoding,
+                etag: String::new(),
+                sha256: String::new(),
+                indexing_root: None,
+            });
+        }
+        let (bytes, body_hash) = diagnostics::check(
+            "content_proofs_and_hash",
+            id,
+            root.bytes.materialize(
+                self.config.max_memory_data_size,
+                Arc::clone(&self.spool_budget),
+            ),
+        )
+        .await?;
+        Ok(VerifiedData {
+            content_length: bytes.len(),
+            bytes,
+            cache_hit: false,
+            id: root.id,
+            block_height: root.block_height,
+            block_hash: Some(root.block_hash),
+            stable_anchor: root.stable_anchor,
+            content_type,
+            content_encoding: root.content_encoding,
+            etag: format!("\"{}\"", URL_SAFE_NO_PAD.encode(body_hash)),
+            sha256: hex(&body_hash),
+            indexing_root: None,
+        })
     }
 
     async fn fetch_direct_with_tags(

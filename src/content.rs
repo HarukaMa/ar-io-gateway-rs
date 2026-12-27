@@ -414,6 +414,10 @@ impl Content {
         matches!(&self.0, Storage::Memory { .. })
     }
 
+    pub(crate) fn is_stream(&self) -> bool {
+        matches!(&self.0, Storage::Stream { .. })
+    }
+
     pub(crate) fn is_materialized(&self) -> bool {
         matches!(&self.0, Storage::Memory { .. } | Storage::File { .. })
     }

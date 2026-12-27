@@ -32,6 +32,11 @@ impl ChunkSource {
     pub(crate) fn new(gateway: &crate::Gateway, geometry: Geometry) -> Arc<Self> {
         let mut gateway = gateway.clone();
         gateway.bundle_indexer = None;
+        // Cached stream content holds its source; detach content caches to avoid cycles.
+        gateway.cache = Default::default();
+        gateway.reference_cache = Default::default();
+        gateway.direct_cache = Default::default();
+        gateway.manifest_cache = Default::default();
         Arc::new(Self {
             gateway,
             geometry,

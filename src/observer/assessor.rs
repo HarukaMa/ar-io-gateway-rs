@@ -1282,6 +1282,161 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn large_reference_reads_only_sampled_chunks_and_caches_root() -> Result<()> {
+        use axum::{Router, response::IntoResponse};
+        use std::{
+            collections::BTreeSet,
+            sync::{
+                Mutex as StdMutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        let chunk_size = crate::MAX_CHUNK_SIZE as usize;
+        let data: Vec<u8> = (0..(16 * chunk_size + 17))
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let (fixture, id, _, server, _) = crate::tests::retrieval_fixture(&data, &[], None).await;
+        let _server = tokio_util::task::AbortOnDropHandle::new(server);
+        let source = fixture.config.trusted_node_url.clone();
+        let client = fixture.client.clone();
+        let total_requests = Arc::new(AtomicUsize::new(0));
+        let chunk_offsets = Arc::new(StdMutex::new(Vec::new()));
+        let total = Arc::clone(&total_requests);
+        let chunks = Arc::clone(&chunk_offsets);
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let client = client.clone();
+            let url = crate::endpoint(&source, uri.path().trim_start_matches('/'));
+            let total = Arc::clone(&total);
+            let chunks = Arc::clone(&chunks);
+            async move {
+                total.fetch_add(1, Ordering::SeqCst);
+                if let Some(offset) = uri
+                    .path()
+                    .strip_prefix("/chunk/")
+                    .and_then(|value| value.parse::<usize>().ok())
+                {
+                    chunks.lock().unwrap().push(offset - 1);
+                }
+                let response = client.get(url).send().await.unwrap();
+                let status = response.status();
+                let body = response.bytes().await.unwrap();
+                (status, body).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let _proxy = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let mut config = fixture.config.clone();
+        config.max_data_size = data.len();
+        config.trusted_node_url = url.clone();
+        config.archive_url = url.clone();
+        config.chunk_sources = vec![url.clone()];
+        config.graphql_sources = vec![format!("{url}/graphql")];
+        let gateway = Gateway::new(config)?;
+
+        let root = crate::server::verified_arns_root(&gateway, &id).await?;
+        assert_eq!(root.id, id);
+        assert_eq!(root.content_length, data.len());
+        assert!(root.bytes.is_stream());
+        assert!(chunk_offsets.lock().unwrap().is_empty());
+        let authenticated = total_requests.load(Ordering::SeqCst);
+        assert!(authenticated > 0);
+
+        let cached = crate::server::verified_arns_root(&gateway, &id).await?;
+        assert!(cached.bytes.is_stream());
+        assert_eq!(total_requests.load(Ordering::SeqCst), authenticated);
+        assert!(chunk_offsets.lock().unwrap().is_empty());
+
+        let entropy = [7u8; 32];
+        let starts: Vec<_> = sample_offsets(&entropy, data.len() as u64).collect();
+        assert_eq!(starts.len(), 5);
+        let mut expected = Sha256::new();
+        let mut expected_chunks = BTreeSet::new();
+        for start in &starts {
+            let start = *start as usize;
+            let end = start + 200;
+            expected.update(&data[start..end]);
+            for chunk in start / chunk_size..=(end - 1) / chunk_size {
+                expected_chunks.insert(chunk);
+            }
+        }
+        let before_digest = total_requests.load(Ordering::SeqCst);
+        let digest = verified_digest(&root.bytes, &entropy).await?;
+        assert_eq!(digest, URL_SAFE_NO_PAD.encode(expected.finalize()));
+        let recorded = chunk_offsets.lock().unwrap().clone();
+        assert_eq!(
+            total_requests.load(Ordering::SeqCst) - before_digest,
+            recorded.len()
+        );
+        let recorded_chunks: BTreeSet<_> =
+            recorded.iter().map(|offset| offset / chunk_size).collect();
+        assert_eq!(recorded_chunks, expected_chunks);
+        assert!(expected_chunks.len() < data.len().div_ceil(chunk_size));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_sampled_chunk_proof_fails_closed() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let chunk_size = crate::MAX_CHUNK_SIZE as usize;
+        let data: Vec<u8> = (0..(4 * chunk_size + 19))
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let (fixture, id, corrupt, server, _) =
+            crate::tests::retrieval_fixture(&data, &[], None).await;
+        let _server = tokio_util::task::AbortOnDropHandle::new(server);
+        let mut config = fixture.config.clone();
+        config.max_data_size = data.len();
+        let gateway = Gateway::new(config)?;
+        let root = crate::server::verified_arns_root(&gateway, &id).await?;
+        assert!(root.bytes.is_stream());
+        assert_eq!(root.bytes.len(), data.len());
+        corrupt.store(true, Ordering::SeqCst);
+        assert!(verified_digest(&root.bytes, &[4u8; 32]).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_reference_whole_body_digest_and_manifest_resolution_work() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let chunk_size = crate::MAX_CHUNK_SIZE as usize;
+        let data: Vec<u8> = (0..(chunk_size + 321)).map(|n| (n % 251) as u8).collect();
+        let (fixture, id, _, server, _) = crate::tests::retrieval_fixture(&data, &[], None).await;
+        let _server = tokio_util::task::AbortOnDropHandle::new(server);
+        let mut config = fixture.config.clone();
+        config.max_data_size = data.len();
+        let gateway = Gateway::new(config)?;
+        let root = crate::server::verified_arns_root(&gateway, &id).await?;
+        assert!(root.bytes.is_stream());
+        assert_eq!(root.content_length, data.len());
+        assert_eq!(
+            verified_digest(&root.bytes, &[2u8; 32]).await?,
+            URL_SAFE_NO_PAD.encode(Sha256::digest(&data))
+        );
+
+        let target = URL_SAFE_NO_PAD.encode([9u8; 32]);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "manifest": "arweave/paths",
+            "version": "0.2.0",
+            "index": {"id": target},
+            "paths": {}
+        }))?;
+        let tags: &[(&[u8], &[u8])] = &[(b"Content-Type", b"application/x.arweave-manifest+json")];
+        let (fixture, id, _, server, requests) =
+            crate::tests::retrieval_fixture(&manifest, tags, None).await;
+        let _server = tokio_util::task::AbortOnDropHandle::new(server);
+        let result = crate::server::verified_arns_root(&fixture, &id).await;
+        assert!(result.is_err_and(|error| error.is::<crate::ContentNotFound>()));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     #[test]
     fn independent_reference_and_four_field_vote() {
         assert!(gateway_url("x@example.com", "").is_err());

@@ -2553,10 +2553,12 @@ async fn retrieve_response(
 pub(crate) async fn verified_arns_root(gateway: &Gateway, id: &str) -> Result<VerifiedData> {
     async fn retrieve(gateway: &Gateway, id: &str) -> Result<VerifiedData> {
         gateway.ensure_allowed(id, None).await?;
-        let data = gateway.retrieve(id).await?;
-        gateway
-            .ensure_allowed(id, Some(data.etag.trim_matches('"')))
-            .await?;
+        let data = gateway.retrieve_reference(id).await?;
+        if !data.etag.is_empty() {
+            gateway
+                .ensure_allowed(id, Some(data.etag.trim_matches('"')))
+                .await?;
+        }
         Ok(data)
     }
 
