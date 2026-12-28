@@ -3732,14 +3732,20 @@ impl BlockStore {
         )
         .await?;
         sql.execute(
-            "WITH winners AS (
-                 SELECT DISTINCT ON (o.key) o.key, o.id, c.height AS block_height, bt.position
-                 FROM public.block_transactions bt
+            "WITH target AS MATERIALIZED (
+                 SELECT o.key, o.id
+                 FROM unnest($1::bytea[]) AS incoming(id)
+                 JOIN public.objects o
+                   ON public.object_id_prefix(o.id)=public.object_id_prefix(incoming.id)
+                  AND o.id=incoming.id
+                 WHERE o.kind=0 AND o.metadata_complete
+             ), winners AS (
+                 SELECT DISTINCT ON (t.key) t.key, t.id, c.height AS block_height, bt.position
+                 FROM target t
+                 JOIN public.block_transactions bt ON bt.object_key=t.key
                  JOIN public.blocks b ON b.hash=bt.block_hash
                  JOIN public.canonical_blocks c ON c.height=b.height AND c.block_hash=b.hash
-                 JOIN public.objects o ON o.key=bt.object_key
-                 WHERE o.id = ANY($1::bytea[]) AND o.kind=0 AND o.metadata_complete
-                 ORDER BY o.key, c.height, bt.position
+                 ORDER BY t.key, c.height, bt.position
              ), changed AS (
                  SELECT w.key, w.id, w.block_height, w.position
                  FROM winners w
