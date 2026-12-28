@@ -129,9 +129,83 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "028_append_only_objects",
         include_str!("../migrations/028_append_only_objects.sql"),
     ),
+    (
+        "029_graphql_prepare_cursor",
+        include_str!("../migrations/029_graphql_prepare_cursor.sql"),
+    ),
 ];
 const METADATA_BATCH_SIZE: usize = 256;
 pub(crate) const MAX_BUNDLE_BATCH_SIZE: usize = 4096;
+const GRAPHQL_PREPARE_BATCH_SIZE_DEFAULT: i64 = 16_384;
+const GRAPHQL_PREPARE_BATCH_SIZE_MAX: i64 = 262_144;
+const GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_DEFAULT: i64 = 2_048;
+const GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_MIN: i64 = 64;
+const GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_MAX: i64 = 65_536;
+const GRAPHQL_PREPARE_PARALLEL_WORKERS_DEFAULT: i64 = 2;
+const GRAPHQL_PREPARE_PARALLEL_WORKERS_MAX: i64 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphqlPrepareSettings {
+    batch_size: i64,
+    maintenance_work_mem_mb: i64,
+    parallel_workers: i64,
+}
+
+impl GraphqlPrepareSettings {
+    fn parse(
+        batch_size: Option<&str>,
+        maintenance_work_mem_mb: Option<&str>,
+        parallel_workers: Option<&str>,
+    ) -> Result<Self> {
+        let settings = Self {
+            batch_size: batch_size
+                .map(|value| value.parse::<i64>())
+                .transpose()
+                .context("invalid AR_IO_GRAPHQL_PREPARE_BATCH_SIZE")?
+                .unwrap_or(GRAPHQL_PREPARE_BATCH_SIZE_DEFAULT),
+            maintenance_work_mem_mb: maintenance_work_mem_mb
+                .map(|value| value.parse::<i64>())
+                .transpose()
+                .context("invalid AR_IO_GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB")?
+                .unwrap_or(GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_DEFAULT),
+            parallel_workers: parallel_workers
+                .map(|value| value.parse::<i64>())
+                .transpose()
+                .context("invalid AR_IO_GRAPHQL_PREPARE_PARALLEL_WORKERS")?
+                .unwrap_or(GRAPHQL_PREPARE_PARALLEL_WORKERS_DEFAULT),
+        };
+        ensure!(
+            (1..=GRAPHQL_PREPARE_BATCH_SIZE_MAX).contains(&settings.batch_size),
+            "AR_IO_GRAPHQL_PREPARE_BATCH_SIZE must be between 1 and {GRAPHQL_PREPARE_BATCH_SIZE_MAX}"
+        );
+        ensure!(
+            (GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_MIN
+                ..=GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_MAX)
+                .contains(&settings.maintenance_work_mem_mb),
+            "AR_IO_GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB must be between \
+             {GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_MIN} and \
+             {GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB_MAX}"
+        );
+        ensure!(
+            (0..=GRAPHQL_PREPARE_PARALLEL_WORKERS_MAX).contains(&settings.parallel_workers),
+            "AR_IO_GRAPHQL_PREPARE_PARALLEL_WORKERS must be between 0 and \
+             {GRAPHQL_PREPARE_PARALLEL_WORKERS_MAX}"
+        );
+        Ok(settings)
+    }
+
+    fn from_env() -> Result<Self> {
+        let batch_size = std::env::var("AR_IO_GRAPHQL_PREPARE_BATCH_SIZE").ok();
+        let maintenance_work_mem_mb =
+            std::env::var("AR_IO_GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB").ok();
+        let parallel_workers = std::env::var("AR_IO_GRAPHQL_PREPARE_PARALLEL_WORKERS").ok();
+        Self::parse(
+            batch_size.as_deref(),
+            maintenance_work_mem_mb.as_deref(),
+            parallel_workers.as_deref(),
+        )
+    }
+}
 const ROW_BATCH_SIZE: usize = 1_000;
 
 const TAG_LOCK_LIMIT: usize = 2048;
@@ -1071,7 +1145,7 @@ impl BlockStore {
         );
         transaction
             .execute(
-                "UPDATE public.graphql_index_state SET ready=false WHERE singleton",
+                "UPDATE public.graphql_index_state SET ready=false, backfill_after=0 WHERE singleton",
                 &[],
             )
             .await?;
@@ -1100,6 +1174,7 @@ impl BlockStore {
     }
 
     pub async fn prepare_graphql_indexes(&mut self) -> Result<()> {
+        let settings = GraphqlPrepareSettings::from_env()?;
         self.migrate_schema(false).await?;
         let locked: bool = self
             .client
@@ -1111,26 +1186,47 @@ impl BlockStore {
             .get(0);
         ensure!(locked, "GraphQL index preparation is already running");
         self.client
-            .batch_execute(
+            .batch_execute(&format!(
                 "SET application_name='ar-io-graphql-index-prepare';
                  SET statement_timeout=0; SET transaction_timeout=0; SET lock_timeout='1s';
-                 SET max_parallel_workers_per_gather=0; SET work_mem='16MB';
-                 SET max_parallel_maintenance_workers=0; SET maintenance_work_mem='256MB'",
-            )
+                 SET max_parallel_workers_per_gather=0; SET work_mem='64MB';
+                 SET max_parallel_maintenance_workers={}; SET maintenance_work_mem='{}MB'",
+                settings.parallel_workers, settings.maintenance_work_mem_mb
+            ))
             .await?;
         let transaction = self.client.transaction().await?;
-        transaction
-            .execute(
-                "UPDATE public.graphql_index_state SET ready=false WHERE singleton",
+        let state = transaction
+            .query_one(
+                "SELECT ready, backfill_after, (SELECT count(*)=2 FROM pg_trigger
+                     WHERE tgenabled='O'
+                       AND ((tgrelid='public.canonical_placements'::regclass AND tgname='placement_filters')
+                         OR (tgrelid='public.objects'::regclass AND tgname='completed_placement_filters')))
+                 FROM public.graphql_index_state WHERE singleton FOR UPDATE",
                 &[],
             )
             .await?;
+        let ready: bool = state.get(0);
+        let persisted_after: i64 = state.get(1);
+        let triggers_ready: bool = state.get(2);
+        let resume_after = if triggers_ready && !ready {
+            persisted_after
+        } else {
+            0
+        };
         transaction
-            .batch_execute(
-                "ALTER TABLE public.canonical_placements ENABLE TRIGGER placement_filters;
-             ALTER TABLE public.objects ENABLE TRIGGER completed_placement_filters",
+            .execute(
+                "UPDATE public.graphql_index_state SET ready=false, backfill_after=$1 WHERE singleton",
+                &[&resume_after],
             )
             .await?;
+        if !triggers_ready {
+            transaction
+                .batch_execute(
+                    "ALTER TABLE public.canonical_placements ENABLE TRIGGER placement_filters;
+                     ALTER TABLE public.objects ENABLE TRIGGER completed_placement_filters",
+                )
+                .await?;
+        }
         transaction.commit().await?;
         let tablespace: String = self.client.query_one(
             "SELECT quote_ident(t.spcname) FROM pg_class c
@@ -1146,48 +1242,63 @@ impl BlockStore {
             )
             .await?
             .get(0);
-        let mut after = 0_i64;
+        const BACKFILL: &str = "
+            WITH batch AS MATERIALIZED (
+                SELECT object_key, id FROM public.canonical_placements
+                WHERE object_key>$1 AND object_key<=$2
+                ORDER BY object_key LIMIT $3
+            ),
+            locked AS MATERIALIZED (
+                SELECT p.object_key FROM batch b
+                JOIN public.canonical_placements p ON p.object_key=b.object_key
+                ORDER BY b.id, p.object_key
+                FOR UPDATE OF p
+            ),
+            updated AS (
+                UPDATE public.canonical_placements p
+                SET owner_filter=CASE WHEN o.metadata_complete THEN public.graphql_filter(o.owner_address) END,
+                    recipient_filter=CASE WHEN o.metadata_complete AND o.target<>''::bytea
+                        THEN public.graphql_filter(o.target) END
+                FROM locked l JOIN public.objects o ON o.key=l.object_key
+                WHERE p.object_key=l.object_key
+                AND ROW(p.owner_filter,p.recipient_filter) IS DISTINCT FROM ROW(
+                    CASE WHEN o.metadata_complete THEN public.graphql_filter(o.owner_address) END,
+                    CASE WHEN o.metadata_complete AND o.target<>''::bytea
+                        THEN public.graphql_filter(o.target) END)
+                RETURNING 1
+            )
+            SELECT (SELECT max(object_key) FROM batch) AS last_key,
+                   (SELECT count(*) FROM updated) AS updated_count";
+        let mut after = resume_after;
         let mut updated_total = 0_u64;
-        let mut reported = tokio::time::Instant::now();
+        let started = tokio::time::Instant::now();
+        let mut reported = started;
         loop {
             let transaction = self.client.transaction().await?;
-            let keys: Vec<i64> = transaction
-                .query(
-                    "SELECT object_key FROM public.canonical_placements
-                 WHERE object_key>$1 AND object_key<=$2 ORDER BY object_key LIMIT 256",
-                    &[&after, &high],
-                )
-                .await?
-                .iter()
-                .map(|row| row.get(0))
-                .collect();
-            let Some(last) = keys.last().copied() else {
+            let row = transaction
+                .query_one(BACKFILL, &[&after, &high, &settings.batch_size])
+                .await?;
+            let last: Option<i64> = row.get(0);
+            let updated: i64 = row.get(1);
+            let Some(last) = last else {
                 transaction.commit().await?;
                 break;
             };
             transaction
-                .query(
-                    "SELECT object_key FROM public.canonical_placements
-                 WHERE object_key=ANY($1) ORDER BY id FOR UPDATE",
-                    &[&keys],
+                .execute(
+                    "UPDATE public.graphql_index_state SET backfill_after=$1 WHERE singleton",
+                    &[&last],
                 )
                 .await?;
-            let updated = transaction.execute(
-                "UPDATE public.canonical_placements p
-                 SET owner_filter=CASE WHEN o.metadata_complete THEN public.graphql_filter(o.owner_address) END,
-                     recipient_filter=CASE WHEN o.metadata_complete AND o.target<>''::bytea
-                         THEN public.graphql_filter(o.target) END
-                 FROM public.objects o WHERE o.key=p.object_key AND p.object_key=ANY($1)
-                 AND ROW(p.owner_filter,p.recipient_filter) IS DISTINCT FROM ROW(
-                     CASE WHEN o.metadata_complete THEN public.graphql_filter(o.owner_address) END,
-                     CASE WHEN o.metadata_complete AND o.target<>''::bytea THEN public.graphql_filter(o.target) END)",
-                &[&keys],
-            ).await?;
             transaction.commit().await?;
             after = last;
-            updated_total += updated;
+            updated_total += u64::try_from(updated)?;
             if reported.elapsed() >= Duration::from_secs(5) || after == high {
-                eprintln!("GraphQL filter backfill: key {after}/{high}, updated {updated_total}");
+                eprintln!(
+                    "GraphQL filter backfill: key {after}/{high}, batch {}, updated {updated_total}, elapsed {}s",
+                    settings.batch_size,
+                    started.elapsed().as_secs()
+                );
                 reported = tokio::time::Instant::now();
             }
         }
@@ -1222,7 +1333,7 @@ impl BlockStore {
         let transaction = self.client.transaction().await?;
         transaction
             .execute(
-                "UPDATE public.graphql_index_state SET ready=true WHERE singleton",
+                "UPDATE public.graphql_index_state SET ready=true, backfill_after=0 WHERE singleton",
                 &[],
             )
             .await?;
@@ -4216,6 +4327,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn graphql_prepare_settings_use_defaults_and_accept_bounds() {
+        assert_eq!(
+            GraphqlPrepareSettings::parse(None, None, None).unwrap(),
+            GraphqlPrepareSettings {
+                batch_size: 16_384,
+                maintenance_work_mem_mb: 2_048,
+                parallel_workers: 2,
+            }
+        );
+        assert_eq!(
+            GraphqlPrepareSettings::parse(Some("1"), Some("64"), Some("0")).unwrap(),
+            GraphqlPrepareSettings {
+                batch_size: 1,
+                maintenance_work_mem_mb: 64,
+                parallel_workers: 0,
+            }
+        );
+        assert_eq!(
+            GraphqlPrepareSettings::parse(Some("262144"), Some("65536"), Some("16")).unwrap(),
+            GraphqlPrepareSettings {
+                batch_size: 262_144,
+                maintenance_work_mem_mb: 65_536,
+                parallel_workers: 16,
+            }
+        );
+    }
+
+    #[test]
+    fn graphql_prepare_settings_reject_invalid_values() {
+        for value in ["0", "262145", "-1", "abc"] {
+            let error = GraphqlPrepareSettings::parse(Some(value), None, None).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("AR_IO_GRAPHQL_PREPARE_BATCH_SIZE"),
+                "{error}"
+            );
+        }
+        for value in ["63", "65537", "-1", "abc"] {
+            let error = GraphqlPrepareSettings::parse(None, Some(value), None).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("AR_IO_GRAPHQL_PREPARE_MAINTENANCE_WORK_MEM_MB"),
+                "{error}"
+            );
+        }
+        for value in ["17", "-1", "abc"] {
+            let error = GraphqlPrepareSettings::parse(None, None, Some(value)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("AR_IO_GRAPHQL_PREPARE_PARALLEL_WORKERS"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn bundle_flag_matches_sql_tag_pair_semantics() {
         let tag = |name: &[u8], value: &[u8]| (name.to_vec(), value.to_vec());
         assert!(bundle_flag(&[
@@ -4953,6 +5123,132 @@ mod tests {
             .await?
             .get(0);
         ensure!(restored, "resumption skipped the stale fingerprint");
+        Ok(())
+    }
+
+    async fn graphql_filters_match(store: &BlockStore, key: i64) -> Result<bool> {
+        let row = store
+            .client
+            .query_one(
+                "SELECT (p.owner_filter IS NOT DISTINCT FROM
+                            CASE WHEN o.metadata_complete THEN public.graphql_filter(o.owner_address) END)
+                        AND (p.recipient_filter IS NOT DISTINCT FROM
+                            CASE WHEN o.metadata_complete AND o.target<>''::bytea
+                                THEN public.graphql_filter(o.target) END)
+                 FROM public.canonical_placements p JOIN public.objects o ON o.key=p.object_key
+                 WHERE p.object_key=$1",
+                &[&key],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires prepared ar_io_rust_test; run serially, changes index readiness"]
+    async fn graphql_prepare_resumes_from_cursor_and_pause_resets_it() -> Result<()> {
+        let mut store = BlockStore::connect(&std::env::var("DATABASE_URL")?).await?;
+        ensure!(
+            store
+                .client
+                .query_one("SELECT current_database()", &[])
+                .await?
+                .get::<_, String>(0)
+                == "ar_io_rust_test",
+            "requires the dedicated test database"
+        );
+        store.migrate().await?;
+        store.require_graphql_indexes().await?;
+        let keys: Vec<i64> = store
+            .client
+            .query(
+                "SELECT p.object_key FROM public.canonical_placements p
+                 JOIN public.objects o ON o.key=p.object_key
+                 WHERE o.metadata_complete ORDER BY p.object_key DESC LIMIT 2",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        ensure!(
+            keys.len() == 2,
+            "requires two complete canonical placements"
+        );
+        let (resumed_after, stale_after) = (keys[1], keys[0]);
+        store
+            .client
+            .execute(
+                "UPDATE public.canonical_placements
+                 SET owner_filter=NULL, recipient_filter=NULL
+                 WHERE object_key=ANY($1)",
+                &[&keys],
+            )
+            .await?;
+        store
+            .client
+            .execute(
+                "UPDATE public.graphql_index_state SET ready=false, backfill_after=$1 WHERE singleton",
+                &[&resumed_after],
+            )
+            .await?;
+        store.prepare_graphql_indexes().await?;
+        let skipped: bool = store
+            .client
+            .query_one(
+                "SELECT owner_filter IS NULL AND recipient_filter IS NULL
+                 FROM public.canonical_placements WHERE object_key=$1",
+                &[&resumed_after],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            skipped,
+            "resumed backfill re-updated a row at or before its cursor"
+        );
+        ensure!(
+            graphql_filters_match(&store, stale_after).await?,
+            "single-statement backfill did not populate placement filters"
+        );
+        let row = store
+            .client
+            .query_one(
+                "SELECT ready, backfill_after FROM public.graphql_index_state WHERE singleton",
+                &[],
+            )
+            .await?;
+        ensure!(
+            row.get::<_, bool>(0) && row.get::<_, i64>(1) == 0,
+            "completed preparation left a resumable cursor"
+        );
+        store
+            .client
+            .execute(
+                "UPDATE public.graphql_index_state SET ready=false, backfill_after=$1 WHERE singleton",
+                &[&resumed_after],
+            )
+            .await?;
+        store.pause_graphql_index_maintenance().await?;
+        let row = store
+            .client
+            .query_one(
+                "SELECT ready, backfill_after FROM public.graphql_index_state WHERE singleton",
+                &[],
+            )
+            .await?;
+        ensure!(
+            !row.get::<_, bool>(0) && row.get::<_, i64>(1) == 0,
+            "pause did not reset the backfill cursor"
+        );
+        store.prepare_graphql_indexes().await?;
+        ensure!(
+            graphql_filters_match(&store, resumed_after).await?,
+            "restarted backfill skipped rows before the reset cursor"
+        );
+        ensure!(
+            graphql_filters_match(&store, stale_after).await?,
+            "restarted backfill corrupted placement filters"
+        );
+        store.require_graphql_indexes().await?;
         Ok(())
     }
 
