@@ -125,6 +125,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "027_set_based_object_id_check",
         include_str!("../migrations/027_set_based_object_id_check.sql"),
     ),
+    (
+        "028_append_only_objects",
+        include_str!("../migrations/028_append_only_objects.sql"),
+    ),
 ];
 const METADATA_BATCH_SIZE: usize = 256;
 pub(crate) const MAX_BUNDLE_BATCH_SIZE: usize = 4096;
@@ -240,6 +244,21 @@ const BUNDLE_FORMAT_FLAGS: &str = "
         bool_or(name='bundle-format' AND value='json'::bytea)
             AND bool_or(name='bundle-version' AND value='1.0.0'::bytea) AS is_json
     FROM requested_tags GROUP BY object_key";
+
+fn bundle_flag(tags: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    let (mut binary_format, mut binary_version) = (false, false);
+    let (mut json_format, mut json_version) = (false, false);
+    for (name, value) in tags {
+        if name.eq_ignore_ascii_case(b"bundle-format") {
+            binary_format |= value == b"binary";
+            json_format |= value == b"json";
+        } else if name.eq_ignore_ascii_case(b"bundle-version") {
+            binary_version |= value == b"2.0.0";
+            json_version |= value == b"1.0.0";
+        }
+    }
+    (binary_format && binary_version) != (json_format && json_version)
+}
 
 fn bundle_lookup_sql() -> String {
     format!(
@@ -828,11 +847,13 @@ impl BlockStore {
             SELECT height AS pending FROM public.canonical_blocks
             WHERE NOT metadata_complete ORDER BY height LIMIT 1
         ), pending AS (
-            SELECT count(*) FILTER (WHERE p.kind=0) AS transactions,
-                count(*) FILTER (WHERE p.kind=1) AS items,
-                min(p.block_height) FILTER (WHERE p.kind=0) AS metadata_pending
-            FROM public.objects o JOIN public.canonical_placements p ON p.object_key=o.key
-            WHERE NOT o.metadata_complete
+            SELECT count(DISTINCT p.id) AS transactions,
+                min(p.block_height) AS metadata_pending
+            FROM public.pending_block_transactions p
+            JOIN public.canonical_blocks c
+              ON c.height=p.block_height AND c.block_hash=p.block_hash
+            JOIN public.block_index_state s
+              ON s.singleton AND c.height>=s.start_height AND c.height<=s.imported_through
         ), totals AS (
             SELECT coalesce(sum(transactions),0) AS transactions, coalesce(sum(items),0) AS items
             FROM public.status_totals
@@ -846,9 +867,9 @@ impl BlockStore {
                 'first_pending_height',least(p.pending,t.metadata_pending)
             ) FROM public.block_index_state s LEFT JOIN progress p ON true CROSS JOIN pending t WHERE singleton),
             'transactions',(SELECT json_build_object(
-                'complete',t.transactions-p.transactions,'pending',p.transactions) FROM totals t CROSS JOIN pending p),
+                'complete',t.transactions,'pending',p.transactions) FROM totals t CROSS JOIN pending p),
             'bundles',(SELECT json_build_object(
-                'items',t.items-p.items,
+                'items',t.items,
                 'scan',(SELECT json_build_object(
                     'boundary_height',s.bundle_scan_boundary,
                     'live_height',CASE WHEN s.bundle_scan_boundary IS NOT NULL
@@ -2047,20 +2068,34 @@ impl BlockStore {
                 Self::lock_bundle_roots(transaction, ids).await?;
             }
             Self::lock_object_ids(transaction, &identities).await?;
-        }
-        if stored_timestamp.is_none() {
-            // Consistent identity order also bounds uniqueness-lock acquisition across writers.
-            for ids in identities.chunks(ROW_BATCH_SIZE) {
+            for (batch, ids) in transaction_ids.chunks(ROW_BATCH_SIZE).enumerate() {
+                let ids: Vec<_> = ids.iter().map(Vec::as_slice).collect();
+                let offset = i64::try_from(batch * ROW_BATCH_SIZE)?;
                 transaction
                     .execute(
-                        "INSERT INTO public.objects (id, kind)
-                         SELECT id, 0 FROM unnest($1::bytea[]) AS incoming(id)
+                        "INSERT INTO public.block_transactions (block_hash, position, object_key)
+                         SELECT $1, ($3 + incoming.ordinality - 1)::integer, o.key
+                         FROM unnest($2::bytea[]) WITH ORDINALITY AS incoming(id, ordinality)
+                         JOIN public.objects o ON public.object_id_prefix(o.id)=public.object_id_prefix(incoming.id)
+                           AND o.id=incoming.id AND o.kind=0 AND o.metadata_complete
+                         ON CONFLICT (block_hash, position) DO NOTHING",
+                        &[&block.hash, &ids, &offset],
+                    )
+                    .await?;
+                transaction
+                    .execute(
+                        "INSERT INTO public.pending_block_transactions
+                             (block_hash, block_height, position, id)
+                         SELECT $1, $4, ($3 + incoming.ordinality - 1)::integer, incoming.id
+                         FROM unnest($2::bytea[]) WITH ORDINALITY AS incoming(id, ordinality)
                          WHERE NOT EXISTS (
                              SELECT 1 FROM public.objects o
                              WHERE public.object_id_prefix(o.id)=public.object_id_prefix(incoming.id)
                                AND o.id=incoming.id
-                         ) ORDER BY id",
-                        &[&ids],
+                         )
+                         ORDER BY incoming.id
+                         ON CONFLICT (block_hash, position) DO NOTHING",
+                        &[&block.hash, &ids, &offset, &height],
                     )
                     .await?;
             }
@@ -2068,19 +2103,6 @@ impl BlockStore {
         for (batch, ids) in transaction_ids.chunks(ROW_BATCH_SIZE).enumerate() {
             let ids: Vec<_> = ids.iter().map(Vec::as_slice).collect();
             let offset = i64::try_from(batch * ROW_BATCH_SIZE)?;
-            if stored_timestamp.is_none() {
-                transaction
-                    .execute(
-                        "INSERT INTO public.block_transactions (block_hash, position, object_key)
-                         SELECT $1, ($3 + incoming.ordinality - 1)::integer, o.key
-                         FROM unnest($2::bytea[]) WITH ORDINALITY AS incoming(id, ordinality)
-                         JOIN public.objects o ON public.object_id_prefix(o.id)=public.object_id_prefix(incoming.id)
-                           AND o.id=incoming.id
-                         ON CONFLICT (block_hash, position) DO NOTHING",
-                        &[&block.hash, &ids, &offset],
-                    )
-                    .await?;
-            }
             let conflict = transaction
                 .query_opt(
                     "SELECT incoming.ordinality
@@ -2088,7 +2110,13 @@ impl BlockStore {
                      LEFT JOIN public.block_transactions bt
                        ON bt.block_hash = $1 AND bt.position = $3 + incoming.ordinality - 1
                      LEFT JOIN public.objects o ON o.key = bt.object_key
-                     WHERE o.id IS DISTINCT FROM incoming.id OR o.kind IS DISTINCT FROM 0::smallint
+                     LEFT JOIN public.pending_block_transactions p
+                       ON p.block_hash = $1 AND p.position = $3 + incoming.ordinality - 1
+                     WHERE NOT (
+                         (bt.object_key IS NOT NULL AND p.id IS NULL
+                          AND o.id=incoming.id AND o.kind=0::smallint AND o.metadata_complete)
+                         OR (bt.object_key IS NULL AND p.id=incoming.id)
+                     )
                      LIMIT 1",
                     &[&block.hash, &ids, &offset],
                 )
@@ -2097,7 +2125,8 @@ impl BlockStore {
         }
         let stored_count: i64 = transaction
             .query_one(
-                "SELECT count(*) FROM public.block_transactions WHERE block_hash = $1",
+                "SELECT (SELECT count(*) FROM public.block_transactions WHERE block_hash = $1)
+                      + (SELECT count(*) FROM public.pending_block_transactions WHERE block_hash = $1)",
                 &[&block.hash],
             )
             .await?
@@ -2195,30 +2224,31 @@ impl BlockStore {
             .copied()
             .map(sql_height)
             .collect::<Result<Vec<_>>>()?;
-        // Keep LIMIT from driving a full placement scan when no transactions are pending.
+        // Keep LIMIT from driving a full scan when no transactions are pending.
         self.client
             .query(
                 "WITH pending AS MATERIALIZED (
-                     SELECT key, id FROM public.objects WHERE kind = 0 AND NOT metadata_complete
-                 ), candidates AS MATERIALIZED (
-                     SELECT o.key, o.id, p.block_height, p.position, p.kind, p.id AS placement_id
-                     FROM pending o
-                     JOIN public.canonical_placements p ON p.object_key = o.key
-                     WHERE NOT (p.block_height = ANY($4::bigint[]))
-                     ORDER BY p.block_height, p.position, p.kind, p.id
-                 )
-                 SELECT o.id, o.block_height
-                 FROM candidates o
-                 WHERE (
-                     SELECT true FROM public.block_index_state s
+                     SELECT p.id, c.height AS block_height, p.position
+                     FROM public.pending_block_transactions p
                      JOIN public.canonical_blocks c
-                       ON c.height >= s.start_height AND c.height <= s.imported_through
-                     JOIN public.blocks b ON b.height = c.height AND b.hash = c.block_hash
-                     JOIN public.block_transactions bt ON bt.block_hash = b.hash
-                     WHERE s.singleton AND c.height BETWEEN $1 AND $2 AND bt.object_key = o.key
-                     LIMIT 1
-                 ) IS TRUE
-                 ORDER BY o.block_height, o.position, o.kind, o.placement_id LIMIT $3",
+                       ON c.height = p.block_height AND c.block_hash = p.block_hash
+                     JOIN public.block_index_state s
+                       ON s.singleton AND c.height >= s.start_height AND c.height <= s.imported_through
+                 ), earliest AS MATERIALIZED (
+                     SELECT DISTINCT ON (id) id, block_height, position
+                     FROM pending
+                     ORDER BY id, block_height, position
+                 ), candidates AS MATERIALIZED (
+                     SELECT e.id, e.block_height, e.position
+                     FROM earliest e
+                     WHERE NOT (e.block_height = ANY($4::bigint[]))
+                       AND EXISTS (
+                           SELECT 1 FROM pending r
+                           WHERE r.id = e.id AND r.block_height BETWEEN $1 AND $2
+                       )
+                     ORDER BY e.block_height, e.position, e.id
+                 )
+                 SELECT id, block_height FROM candidates LIMIT $3",
                 &[
                     &sql_height(start)?,
                     &sql_height(end)?,
@@ -3271,10 +3301,17 @@ impl BlockStore {
         let rows = self
             .client
             .query(
-                "SELECT o.id, o.format, o.data_size::text, o.kind=0 AND o.metadata_complete
-                 FROM public.block_transactions bt
-                 JOIN public.objects o ON o.key=bt.object_key
-                 WHERE bt.block_hash=$1",
+                "SELECT id, format, data_size, complete FROM (
+                     SELECT bt.position, o.id, o.format, o.data_size::text AS data_size,
+                            o.kind=0 AND o.metadata_complete AS complete
+                     FROM public.block_transactions bt
+                     JOIN public.objects o ON o.key=bt.object_key
+                     WHERE bt.block_hash=$1
+                     UNION ALL
+                     SELECT p.position, p.id, NULL::smallint, NULL::text, false
+                     FROM public.pending_block_transactions p
+                     WHERE p.block_hash=$1
+                 ) rows ORDER BY position",
                 &[&block_hash],
             )
             .await?;
@@ -3428,6 +3465,10 @@ impl BlockStore {
             .iter()
             .map(|object| object.data_root.as_deref())
             .collect();
+        let is_bundles: Vec<_> = objects
+            .iter()
+            .map(|object| bundle_flag(&object.tags))
+            .collect();
         let parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
             &ids,
             &kinds,
@@ -3444,6 +3485,7 @@ impl BlockStore {
             &rewards,
             &denominations,
             &data_roots,
+            &is_bundles,
         ];
         sql.query(statement, parameters).await
     }
@@ -3460,7 +3502,7 @@ impl BlockStore {
         if objects.is_empty() {
             return Ok(WrittenObjects::new());
         }
-        let (objects, completed, keys) = crate::profiling::measure(
+        let (objects, written, keys) = crate::profiling::measure(
             crate::profiling::Stage::MetadataObjects,
             async {
         let mut objects: Vec<_> = objects.iter().collect();
@@ -3519,35 +3561,21 @@ impl BlockStore {
         const INPUT: &str = "unnest(
             $1::bytea[], $2::smallint[], $3::bytea[], $4::bytea[], $5::bytea[], $6::bytea[],
             $7::text[], $8::text[], $9::text[], $10::smallint[], $11::smallint[],
-            $12::text[], $13::text[], $14::bigint[], $15::bytea[]
+            $12::text[], $13::text[], $14::bigint[], $15::bytea[], $16::boolean[]
         ) AS incoming(
             id, kind, signature, anchor, owner_address, target, data_size,
             content_type, content_encoding, signature_type, format, quantity,
-            reward, denomination, data_root
+            reward, denomination, data_root, is_bundle
         )";
         static WRITE: LazyLock<String> = LazyLock::new(|| format!(
-                    "WITH completed AS (
-                     UPDATE public.objects stored
-                     SET signature=incoming.signature, anchor=incoming.anchor,
-                         owner_address=incoming.owner_address, target=incoming.target,
-                         data_size=incoming.data_size::public.uint128, content_type=incoming.content_type,
-                         content_encoding=incoming.content_encoding, signature_type=incoming.signature_type,
-                         format=incoming.format, quantity=incoming.quantity::numeric, reward=incoming.reward::numeric,
-                         denomination=incoming.denomination, data_root=incoming.data_root,
-                         metadata_complete=true, indexed_at=extract(epoch FROM statement_timestamp())::bigint
-                     FROM {INPUT}
-                     WHERE public.object_id_prefix(stored.id)=public.object_id_prefix(incoming.id)
-                       AND stored.id=incoming.id AND NOT stored.metadata_complete AND stored.kind=incoming.kind
-                     RETURNING stored.key,stored.id
-                     ), inserted AS (
-                     INSERT INTO public.objects
+                    "INSERT INTO public.objects
                         (id, kind, signature, anchor, owner_address, target, data_size,
                          content_type, content_encoding, signature_type, format, quantity,
-                         reward, denomination, data_root, metadata_complete, indexed_at)
+                         reward, denomination, data_root, metadata_complete, indexed_at, is_bundle)
                      SELECT id, kind, signature, anchor, owner_address, target, data_size::public.uint128,
                             content_type, content_encoding, signature_type, format, quantity::numeric,
                             reward::numeric, denomination, data_root, true,
-                            extract(epoch FROM statement_timestamp())::bigint
+                            extract(epoch FROM statement_timestamp())::bigint, is_bundle
                      FROM {INPUT}
                      WHERE NOT EXISTS (
                          SELECT 1 FROM public.objects existing
@@ -3555,8 +3583,7 @@ impl BlockStore {
                            AND existing.id=incoming.id
                      )
                      ORDER BY id
-                     RETURNING key,id
-                     ) SELECT key,id,false FROM completed UNION ALL SELECT key,id,true FROM inserted"
+                     RETURNING key,id"
         ));
         static MATCH: LazyLock<String> = LazyLock::new(|| format!(
                     "SELECT stored.key,stored.id FROM {INPUT}
@@ -3575,13 +3602,11 @@ impl BlockStore {
                              incoming.denomination, incoming.data_root)"
         ));
         let mut keys = WrittenObjects::new();
-        let mut completed = HashSet::new();
+        let mut written = HashSet::new();
         for row in Self::query_object_rows(sql, &WRITE, &objects).await? {
             let key: i64 = row.try_get(0)?;
-            completed.insert(key);
-            if row.try_get::<_, bool>(2)? {
-                keys.insert(row.try_get(1)?, WrittenObject { key, is_new: true });
-            }
+            written.insert(key);
+            keys.insert(row.try_get(1)?, WrittenObject { key, is_new: true });
         }
         let existing: Vec<_> = objects.iter().copied().filter(|object| !keys.contains_key(&object.id)).collect();
         if !existing.is_empty() {
@@ -3592,7 +3617,8 @@ impl BlockStore {
             }
         }
         ensure!(keys.len() == objects.len(), "conflicting immutable object metadata");
-                Ok((objects, completed, keys))
+        Self::complete_pending_transactions(sql, &objects).await?;
+                Ok((objects, written, keys))
             },
         )
         .await?;
@@ -3608,18 +3634,18 @@ impl BlockStore {
                 let object_keys: Vec<_> = batch.iter().map(|object|
                     keys.get(&object.id).map(|stored| stored.key).context("missing verified object key"))
                     .collect::<Result<_>>()?;
-                let completed_keys: Vec<_> = object_keys.iter().copied().filter(|key| completed.contains(key)).collect();
+                let written_keys: Vec<_> = object_keys.iter().copied().filter(|key| written.contains(key)).collect();
                 let refs = batch.iter()
                     .map(|object| packed_tags::pack_refs(object, &dictionary_keys))
                     .collect::<Result<Vec<_>>>()?;
                 crate::profiling::measure(crate::profiling::Stage::TagInsert, async {
-                    if !completed_keys.is_empty() && refs.iter().any(|bytes| !bytes.is_empty()) {
+                    if !written_keys.is_empty() && refs.iter().any(|bytes| !bytes.is_empty()) {
                         sql.execute(
                         "INSERT INTO public.object_tags(object_key,refs)
                          SELECT * FROM unnest($1::bigint[],$2::bytea[]) incoming(object_key,refs)
                          WHERE object_key=ANY($3::bigint[]) AND octet_length(refs)>0
                          ON CONFLICT(object_key) DO NOTHING",
-                        &[&object_keys, &refs, &completed_keys],
+                        &[&object_keys, &refs, &written_keys],
                         ).await.context("writing packed object tags")?;
                     }
                     Ok(())
@@ -3660,6 +3686,79 @@ impl BlockStore {
             Ok(())
         }).await?;
         Ok(keys)
+    }
+
+    async fn complete_pending_transactions(
+        sql: &mut BatchSql<'_, '_>,
+        objects: &[&ObjectMetadata],
+    ) -> Result<()> {
+        let all_ids: Vec<_> = objects.iter().map(|object| object.id.as_slice()).collect();
+        let conflict = sql
+            .query_opt(
+                "SELECT 1 FROM public.pending_block_transactions p
+                 JOIN public.objects o ON public.object_id_prefix(o.id)=public.object_id_prefix(p.id)
+                   AND o.id=p.id
+                 WHERE p.id = ANY($1::bytea[]) AND o.kind<>0 LIMIT 1",
+                &[&all_ids],
+            )
+            .await?;
+        ensure!(conflict.is_none(), "conflicting immutable object metadata");
+        let ids: Vec<_> = all_ids
+            .iter()
+            .zip(objects)
+            .filter(|(_, object)| object.kind == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sql.execute(
+            "WITH pending AS MATERIALIZED (
+                 SELECT p.id,p.block_hash,p.position
+                 FROM public.pending_block_transactions p
+                 WHERE p.id = ANY($1::bytea[])
+             ), inserted AS (
+                 INSERT INTO public.block_transactions (block_hash, position, object_key)
+                 SELECT p.block_hash, p.position, o.key
+                 FROM pending p
+                 JOIN public.objects o ON public.object_id_prefix(o.id)=public.object_id_prefix(p.id)
+                   AND o.id=p.id AND o.kind=0 AND o.metadata_complete
+                 RETURNING block_hash, position
+             )
+             DELETE FROM public.pending_block_transactions p
+             USING pending
+             WHERE p.block_hash=pending.block_hash AND p.position=pending.position",
+            &[&ids],
+        )
+        .await?;
+        sql.execute(
+            "WITH winners AS (
+                 SELECT DISTINCT ON (o.key) o.key, o.id, c.height AS block_height, bt.position
+                 FROM public.block_transactions bt
+                 JOIN public.blocks b ON b.hash=bt.block_hash
+                 JOIN public.canonical_blocks c ON c.height=b.height AND c.block_hash=b.hash
+                 JOIN public.objects o ON o.key=bt.object_key
+                 WHERE o.id = ANY($1::bytea[]) AND o.kind=0 AND o.metadata_complete
+                 ORDER BY o.key, c.height, bt.position
+             ), changed AS (
+                 SELECT w.key, w.id, w.block_height, w.position
+                 FROM winners w
+                 LEFT JOIN public.canonical_placements p ON p.object_key=w.key
+                 WHERE p.object_key IS NULL
+                    OR ROW(w.block_height, w.position) < ROW(p.block_height, p.position)
+             )
+             INSERT INTO public.canonical_placements AS placement
+                (object_key, block_height, position, kind, id)
+             SELECT key, block_height, position, 0::smallint, id
+             FROM changed ORDER BY id, key
+             ON CONFLICT (object_key) DO UPDATE SET block_height=EXCLUDED.block_height,
+                 position=EXCLUDED.position, kind=EXCLUDED.kind, id=EXCLUDED.id
+             WHERE ROW(EXCLUDED.block_height, EXCLUDED.position)
+                 < ROW(placement.block_height, placement.position)",
+            &[&ids],
+        )
+        .await?;
+        Ok(())
     }
 
     fn tag_inputs<'a>(
@@ -4109,6 +4208,35 @@ fn pair_from_row(row: &Row) -> Result<(IndexBlock, IndexBlock)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_flag_matches_sql_tag_pair_semantics() {
+        let tag = |name: &[u8], value: &[u8]| (name.to_vec(), value.to_vec());
+        assert!(bundle_flag(&[
+            tag(b"Bundle-Format", b"binary"),
+            tag(b"bundle-version", b"2.0.0"),
+        ]));
+        assert!(bundle_flag(&[
+            tag(b"bundle-format", b"json"),
+            tag(b"Bundle-Version", b"1.0.0")
+        ]));
+        assert!(!bundle_flag(&[
+            tag(b"bundle-format", b"binary"),
+            tag(b"bundle-version", b"2.0.0"),
+            tag(b"bundle-format", b"json"),
+            tag(b"bundle-version", b"1.0.0"),
+        ]));
+        assert!(!bundle_flag(&[tag(b"bundle-format", b"binary")]));
+        assert!(!bundle_flag(&[
+            tag(b"bundle-format", b"binary"),
+            tag(b"bundle-version", b"1.0.0"),
+        ]));
+        assert!(bundle_flag(&[
+            tag(b"bundle-format", b"binary"),
+            tag(b"bundle-version", b"2.0.0"),
+            tag(b"bundle-format", b"binary"),
+        ]));
+    }
 
     #[test]
     fn wrapped_tag_conflict_retries_only_cache_dependent_writes() {
@@ -4954,18 +5082,9 @@ mod tests {
             .await?;
         let mut writer = store.reconnect().await?;
         let transaction = writer.client.transaction().await?;
-        let stub_key: i64 = transaction
-            .query_one(
-                "INSERT INTO public.objects(id,kind) VALUES($1,$2) RETURNING key",
-                &[&first.id, &first.kind],
-            )
-            .await?
-            .get(0);
         let keys = BlockStore::write_objects(&transaction, std::slice::from_ref(&first)).await?;
-        ensure!(
-            keys == vec![stub_key],
-            "completion replaced the stub identity"
-        );
+        ensure!(keys.len() == 1, "initial object write failed");
+        let first_key = keys[0];
         let mut concurrent = store.reconnect().await?;
         let objects = vec![first.clone(), second.clone()];
         let pending = concurrent.record_objects(&objects);
@@ -4994,7 +5113,7 @@ mod tests {
             );
             if row.get::<_, Vec<u8>>(0) == first.id {
                 ensure!(
-                    row.get::<_, i64>(1) == stub_key,
+                    row.get::<_, i64>(1) == first_key,
                     "concurrent replay replaced the key"
                 );
             }
@@ -5028,7 +5147,7 @@ mod tests {
         let error = transaction
             .execute(
                 "UPDATE public.objects SET id=$1 WHERE key=$2",
-                &[&second.id, &stub_key],
+                &[&second.id, &first_key],
             )
             .await
             .expect_err("duplicate ID update accepted");
@@ -5514,10 +5633,13 @@ mod tests {
             )?;
             let expected: Vec<i64> = client
                 .query_one(
-                    "SELECT ARRAY[count(*) FILTER (WHERE p.kind=0 AND o.metadata_complete),
-                    count(*) FILTER (WHERE p.kind=0 AND NOT o.metadata_complete),
-                    count(*) FILTER (WHERE p.kind=1 AND o.metadata_complete)]
-                 FROM public.canonical_placements p JOIN public.objects o ON o.key=p.object_key",
+                    "SELECT ARRAY[
+                    (SELECT count(*) FROM public.canonical_placements WHERE kind=0),
+                    (SELECT count(DISTINCT p.id) FROM public.pending_block_transactions p
+                     JOIN public.canonical_blocks c ON c.height=p.block_height AND c.block_hash=p.block_hash
+                     JOIN public.block_index_state s ON s.singleton
+                       AND c.height>=s.start_height AND c.height<=s.imported_through),
+                    (SELECT count(*) FROM public.canonical_placements WHERE kind=1)]",
                     &[],
                 )
                 .await?
@@ -5801,77 +5923,203 @@ mod tests {
             )
             .await?;
         let result: Result<()> = async {
-            let indexed: bool = store.client.query_one(
-                "SELECT EXISTS (SELECT 1 FROM public.ar_io_schema_migrations
-                 WHERE version = 7 AND name = '007_pending_transactions')", &[],
-            ).await?.get(0);
-            if !indexed {
-                store.client.batch_execute(include_str!("../migrations/007_pending_transactions.sql")).await?;
+            let original_imported: Option<i64> = store
+                .client
+                .query_one(
+                    "SELECT imported_through FROM public.block_index_state WHERE singleton",
+                    &[],
+                )
+                .await?
+                .get(0);
+            let base: i64 = store
+                .client
+                .query_one(
+                    "SELECT coalesce(max(height),0)+1000 FROM public.canonical_blocks",
+                    &[],
+                )
+                .await?
+                .get(0);
+            let next = base + 1;
+            let make_hash = |label: &[u8], height: i64| {
+                let mut hash = crate::sha256(&[label, &height.to_be_bytes()]).to_vec();
+                hash.extend_from_slice(&[0; 16]);
+                hash
+            };
+            let hash1 = make_hash(b"pending-order-1", base);
+            let hash2 = make_hash(b"pending-order-2", next);
+            for (height, hash) in [(base, &hash1), (next, &hash2)] {
+                store
+                    .client
+                    .execute(
+                        "INSERT INTO public.blocks(height,hash,tx_root,weave_size,timestamp)
+                         VALUES($1,$2,''::bytea,0,1)",
+                        &[&height, hash],
+                    )
+                    .await?;
+                store
+                    .client
+                    .execute(
+                        "INSERT INTO public.canonical_blocks(height,block_hash,metadata_complete)
+                         VALUES($1,$2,true)",
+                        &[&height, hash],
+                    )
+                    .await?;
             }
-            let rows = store.client.query(
-                "SELECT o.key, o.id, p.block_height, p.position, c.block_hash
-                 FROM public.canonical_placements p
-                 JOIN public.objects o ON o.key = p.object_key
-                 JOIN public.canonical_blocks c ON c.height = p.block_height
-                 JOIN public.block_transactions bt ON bt.block_hash = c.block_hash
-                   AND bt.object_key = o.key AND bt.position = p.position
-                 WHERE o.kind = 0 AND o.metadata_complete
-                 ORDER BY p.block_height, p.position, p.kind, p.id LIMIT 2", &[],
-            ).await?;
-            ensure!(rows.len() == 2, "requires two indexed L1 fixtures");
-            let height: i64 = rows[0].get(2);
-            ensure!(rows[1].get::<_, i64>(2) == height, "fixtures must share a block");
-            ensure!(store.pending_transactions(height as u64, height as u64, 256, &[]).await?.is_empty(),
-                "fixture block already has pending transactions");
-            let keys: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
-            let expected: Vec<(Vec<u8>, u64)> = rows.iter().map(|row| (row.get(1), height as u64)).collect();
-            let original_hash: Vec<u8> = rows[0].get(4);
-            ensure!(store.block_transaction_sizes(&original_hash).await?.is_some(),
-                "complete block lost its offset geometry");
-            store.client.execute("UPDATE public.objects SET metadata_complete = false WHERE key = ANY($1)", &[&keys]).await?;
-            ensure!(store.block_transaction_sizes(&original_hash).await?.is_none(),
-                "incomplete members were silently dropped from offset geometry");
-            ensure!(store.pending_transactions(height as u64, height as u64, 1, &[]).await? == expected[..1],
-                "pending limit or chronology changed");
-            ensure!(store.pending_transactions(height as u64, height as u64, 256, &[]).await? == expected,
-                "pending canonical members were lost");
-            ensure!(store.pending_transactions(height as u64, height as u64, 256, &[height as u64]).await?.is_empty(),
-                "in-flight block was selected again");
+            store
+                .client
+                .execute(
+                    "UPDATE public.block_index_state
+                     SET imported_through=$1, checkpoint_height=greatest(checkpoint_height,$1)
+                     WHERE singleton",
+                    &[&next],
+                )
+                .await?;
+            let make_id = |label: &[u8]| crate::sha256(&[b"pending-order", label]).to_vec();
+            let id_a = make_id(b"a");
+            let id_b = make_id(b"b");
+            let id_c = make_id(b"c");
+            for (height, hash, position, id) in [
+                (base, &hash1, 0_i32, &id_a),
+                (base, &hash1, 1_i32, &id_b),
+                (next, &hash2, 0_i32, &id_c),
+                (next, &hash2, 1_i32, &id_a),
+            ] {
+                store
+                    .client
+                    .execute(
+                        "INSERT INTO public.pending_block_transactions
+                             (block_hash,block_height,position,id)
+                         VALUES($1,$2,$3,$4)",
+                        &[hash, &height, &position, id],
+                    )
+                    .await?;
+            }
+            let expected = vec![
+                (id_a.clone(), base as u64),
+                (id_b.clone(), base as u64),
+                (id_c.clone(), next as u64),
+            ];
+            ensure!(
+                store
+                    .pending_transactions(base as u64, next as u64, 1, &[])
+                    .await?
+                    == expected[..1],
+                "pending limit or chronology changed"
+            );
+            ensure!(
+                store
+                    .pending_transactions(base as u64, next as u64, 256, &[])
+                    .await?
+                    == expected,
+                "pending canonical rows lost ordering or duplicated an ID"
+            );
+            ensure!(
+                store
+                    .pending_transactions(base as u64, next as u64, 256, &[base as u64])
+                    .await?
+                    == vec![(id_c.clone(), next as u64)],
+                "in-flight earliest placement was selected again"
+            );
+            ensure!(
+                store
+                    .pending_transactions(next as u64, next as u64, 256, &[])
+                    .await?
+                    == vec![(id_a.clone(), base as u64), (id_c.clone(), next as u64)],
+                "earlier occurrence was confused with range membership"
+            );
+            ensure!(
+                store
+                    .pending_transactions(next as u64, next as u64, 1, &[])
+                    .await?
+                    == vec![(id_a.clone(), base as u64)],
+                "range candidate did not use the pending placement"
+            );
+            store
+                .client
+                .execute(
+                    "DELETE FROM public.canonical_blocks WHERE height=$1",
+                    &[&base],
+                )
+                .await?;
+            ensure!(
+                store
+                    .pending_transactions(base as u64, next as u64, 256, &[])
+                    .await?
+                    == vec![(id_c.clone(), next as u64), (id_a.clone(), next as u64)],
+                "rewind did not cascade pending block staging rows"
+            );
+            store
+                .client
+                .execute(
+                    "UPDATE public.block_index_state SET imported_through=$1 WHERE singleton",
+                    &[&original_imported],
+                )
+                .await?;
+            store
+                .client
+                .execute(
+                    "DELETE FROM public.canonical_blocks WHERE height=$1",
+                    &[&next],
+                )
+                .await?;
+            ensure!(
+                store
+                    .pending_transactions(base as u64, next as u64, 256, &[])
+                    .await?
+                    .is_empty(),
+                "empty pending range returned rows"
+            );
 
-            let next = store.client.query_one(
-                "SELECT c.height, c.block_hash FROM public.canonical_blocks c
-                 JOIN public.block_index_state s ON s.singleton
-                 WHERE c.height > $1 AND c.height <= s.imported_through
-                   AND NOT EXISTS (SELECT 1 FROM public.block_transactions bt WHERE bt.block_hash = c.block_hash)
-                 ORDER BY c.height LIMIT 1", &[&height],
-            ).await?;
-            let next_height: i64 = next.get(0);
-            let next_hash: Vec<u8> = next.get(1);
-            ensure!(store.pending_transactions(next_height as u64, next_height as u64, 256, &[]).await?.is_empty(),
-                "empty range returned pending transactions");
-            store.client.execute(
-                "INSERT INTO public.block_transactions (block_hash, position, object_key) VALUES ($1, 0, $2)",
-                &[&next_hash, &keys[0]],
-            ).await?;
-            ensure!(store.pending_transactions(next_height as u64, next_height as u64, 256, &[]).await? == expected[..1],
-                "canonical occurrence was confused with preferred placement");
-            ensure!(store.pending_transactions(height as u64, next_height as u64, 256, &[]).await? == expected,
-                "multiple canonical occurrences duplicated a pending transaction");
-
-            let fork_hash = vec![0xa6u8; 48];
-            store.client.execute(
-                "INSERT INTO public.blocks (height, hash, previous_hash, tx_root, weave_size, timestamp)
-                 SELECT height, $1, previous_hash, tx_root, weave_size, timestamp FROM public.blocks WHERE hash = $2",
-                &[&fork_hash, &original_hash],
-            ).await?;
-            store.client.execute(
-                "UPDATE public.block_transactions SET block_hash = $1 WHERE block_hash = $2 AND object_key = $3",
-                &[&fork_hash, &original_hash, &keys[0]],
-            ).await?;
-            ensure!(store.pending_transactions(height as u64, height as u64, 1, &[]).await? == expected[1..],
-                "noncanonical first candidate prevented finding the next pending transaction");
+            let fixture = store
+                .client
+                .query_one(
+                    "SELECT c.height,c.block_hash FROM public.canonical_blocks c
+                     JOIN public.block_index_state s ON s.singleton
+                     WHERE c.height BETWEEN s.start_height AND s.imported_through
+                       AND EXISTS (
+                           SELECT 1 FROM public.block_transactions bt
+                           JOIN public.objects o ON o.key=bt.object_key
+                           WHERE bt.block_hash=c.block_hash AND o.kind=0 AND o.metadata_complete
+                       )
+                     ORDER BY c.height LIMIT 1",
+                    &[],
+                )
+                .await?;
+            let height: i64 = fixture.get(0);
+            let hash: Vec<u8> = fixture.get(1);
+            ensure!(
+                store.block_transaction_sizes(&hash).await?.is_some(),
+                "complete block lost its offset geometry"
+            );
+            let pending_id = crate::sha256(&[b"pending-order", b"size"]).to_vec();
+            store
+                .client
+                .execute(
+                    "INSERT INTO public.pending_block_transactions
+                         (block_hash,block_height,position,id)
+                     VALUES($1,$2,(SELECT coalesce(max(position),-1)+1
+                         FROM public.pending_block_transactions WHERE block_hash=$1),$3)",
+                    &[&hash, &height, &pending_id],
+                )
+                .await?;
+            ensure!(
+                store.block_transaction_sizes(&hash).await?.is_none(),
+                "pending members were silently dropped from offset geometry"
+            );
+            store
+                .client
+                .execute(
+                    "DELETE FROM public.pending_block_transactions WHERE block_hash=$1 AND id=$2",
+                    &[&hash, &pending_id],
+                )
+                .await?;
+            ensure!(
+                store.block_transaction_sizes(&hash).await?.is_some(),
+                "completed block lost offset geometry after pending staging"
+            );
             Ok(())
-        }.await;
+        }
+        .await;
         store.client.batch_execute("ROLLBACK").await?;
         result
     }
@@ -6262,8 +6510,12 @@ mod tests {
             store.client.execute(
                 "UPDATE public.canonical_blocks SET metadata_complete=true WHERE height=$1", &[&tip_height],
             ).await?;
+            let pending_id = vec![0x5au8; 32];
             store.client.execute(
-                "UPDATE public.objects SET metadata_complete=false WHERE key=$1", &[incoming],
+                "INSERT INTO public.pending_block_transactions(block_hash,block_height,position,id)
+                 VALUES($1,$2,(SELECT coalesce(max(position),-1)+1 FROM public.pending_block_transactions
+                    WHERE block_hash=$1),$3)",
+                &[&tip_hash, &tip_height, &pending_id],
             ).await?;
             let (waiting, backfill) = store.pending_bundle_scan(&scan, 0).await?;
             ensure!(backfill && waiting.roots == expected[64..128],
@@ -6274,8 +6526,11 @@ mod tests {
             )?;
             ensure!(status["chain"]["metadata_height"].as_u64() == Some(height as u64),
                 "status metadata height ignored pending transactions");
+            ensure!(status["transactions"]["pending"].as_u64() == Some(1),
+                "status pending transaction count ignored staging rows");
             store.client.execute(
-                "UPDATE public.objects SET metadata_complete=true WHERE key=$1", &[incoming],
+                "DELETE FROM public.pending_block_transactions WHERE block_hash=$1 AND id=$2",
+                &[&tip_hash, &pending_id],
             ).await?;
             let (live, backfill) = store.pending_bundle_scan(&scan, 0).await?;
             ensure!(!backfill && live.roots == vec![(roots.last().unwrap().0.clone(),tip_height as u64,size)],
@@ -8069,5 +8324,579 @@ mod tests {
         }.await;
         store.client.batch_execute("ROLLBACK").await?;
         result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires schema 28 in ar_io_rust_test; all changes roll back"]
+    async fn append_only_objects_ingest_avoids_object_updates_and_preserves_totals() -> Result<()> {
+        let mut store = BlockStore::connect(&std::env::var("DATABASE_URL")?).await?;
+        ensure!(
+            store
+                .client
+                .query_one("SELECT current_database()", &[])
+                .await?
+                .get::<_, String>(0)
+                == "ar_io_rust_test",
+            "requires the dedicated test database"
+        );
+        let transaction = store.client.transaction().await?;
+        transaction
+            .batch_execute("SET LOCAL statement_timeout='15s'; SET LOCAL lock_timeout='2s'")
+            .await?;
+        transaction
+            .batch_execute(
+                "CREATE FUNCTION public.append_only_update_guard() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     RAISE EXCEPTION 'public.objects update detected';
+                 END $$;
+                 CREATE TRIGGER append_only_update_guard BEFORE UPDATE ON public.objects
+                 FOR EACH ROW EXECUTE FUNCTION public.append_only_update_guard();",
+            )
+            .await
+            .context("installing object update guard")?;
+        let base: i64 = transaction
+            .query_one(
+                "SELECT coalesce(max(height),0)+1000 FROM public.canonical_blocks",
+                &[],
+            )
+            .await?
+            .get(0);
+        let hash: Vec<u8> = {
+            let mut hash = crate::sha256(&[b"append-only-ingest", &base.to_be_bytes()]).to_vec();
+            hash.extend_from_slice(&[0; 16]);
+            hash
+        };
+        transaction
+            .execute(
+                "INSERT INTO public.blocks(height,hash,tx_root,weave_size)
+                 VALUES($1,$2,$3,100000)",
+                &[&base, &hash, &vec![0u8; 32]],
+            )
+            .await?;
+        transaction
+            .execute(
+                "INSERT INTO public.canonical_blocks(height,block_hash) VALUES($1,$2)",
+                &[&base, &hash],
+            )
+            .await?;
+        transaction
+            .execute(
+                "UPDATE public.block_index_state
+                 SET imported_through=$1, checkpoint_height=greatest(checkpoint_height,$1)
+                 WHERE singleton",
+                &[&base],
+            )
+            .await?;
+        let before_bundles: serde_json::Value = serde_json::from_str(
+            transaction
+                .query_one(BlockStore::BUNDLE_TOTALS, &[])
+                .await?
+                .get(0),
+        )?;
+        let before_status: serde_json::Value = serde_json::from_str(
+            transaction
+                .query_one(BlockStore::STATUS_PROGRESS, &[])
+                .await?
+                .get(0),
+        )?;
+        let make_object =
+            |label: &[u8], kind: i16, data_size: u128, tags: Vec<(Vec<u8>, Vec<u8>)>| {
+                ObjectMetadata {
+                    id: crate::sha256(&[b"append-only-object", label]).to_vec(),
+                    kind,
+                    signature: vec![1],
+                    anchor: vec![1],
+                    owner_address: crate::sha256(&[b"append-only-owner", label]).to_vec(),
+                    owner_public_key: vec![2],
+                    target: Vec::new(),
+                    data_size,
+                    content_type: Some("application/octet-stream".to_owned()),
+                    content_encoding: None,
+                    signature_type: 1,
+                    format: None,
+                    quantity: None,
+                    reward: None,
+                    denomination: None,
+                    data_root: None,
+                    tags,
+                }
+            };
+        let root = make_object(
+            b"root",
+            0,
+            1000,
+            vec![
+                (b"Bundle-Format".to_vec(), b"binary".to_vec()),
+                (b"Bundle-Version".to_vec(), b"2.0.0".to_vec()),
+                (b"Extra".to_vec(), b"root".to_vec()),
+            ],
+        );
+        let pending = make_object(b"pending", 0, 10, Vec::new());
+        let block = IndexBlock {
+            height: u64::try_from(base)?,
+            hash: hash.clone(),
+            previous_hash: None,
+            tx_root: vec![0; 32],
+            weave_size: 100000,
+        };
+        let transaction_ids = vec![root.id.clone(), pending.id.clone()];
+        BlockStore::write_block_metadata(&transaction, &block, 77, &transaction_ids).await?;
+        let pending_count: i64 = transaction
+            .query_one(
+                "SELECT count(*) FROM public.pending_block_transactions WHERE block_hash=$1",
+                &[&hash],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            pending_count == 2,
+            "block metadata did not stage pending transactions"
+        );
+        let staged_ids: Vec<&[u8]> = vec![root.id.as_slice(), pending.id.as_slice()];
+        let staged_objects: i64 = transaction
+            .query_one(
+                "SELECT count(*) FROM public.objects WHERE id=ANY($1::bytea[])",
+                &[&staged_ids],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            staged_objects == 0,
+            "block metadata inserted incomplete objects"
+        );
+
+        BlockStore::write_objects(&transaction, std::slice::from_ref(&root)).await?;
+        let root_row = transaction
+            .query_one(
+                "SELECT key, metadata_complete, is_bundle FROM public.objects WHERE id=$1",
+                &[&root.id],
+            )
+            .await?;
+        let root_key: i64 = root_row.get(0);
+        ensure!(
+            root_row.get::<_, bool>(1) && root_row.get::<_, bool>(2),
+            "completed bundle root was not complete and flagged as a bundle"
+        );
+        let root_membership = transaction
+            .query(
+                "SELECT object_key, position FROM public.block_transactions WHERE block_hash=$1",
+                &[&hash],
+            )
+            .await?;
+        ensure!(
+            root_membership.len() == 1
+                && root_membership[0].get::<_, i64>(0) == root_key
+                && root_membership[0].get::<_, i32>(1) == 0,
+            "completed transaction did not move into block transactions"
+        );
+        let placement = transaction
+            .query_one(
+                "SELECT block_height, position, kind, owner_filter IS NOT NULL, recipient_filter
+                 FROM public.canonical_placements WHERE object_key=$1",
+                &[&root_key],
+            )
+            .await?;
+        ensure!(
+            placement.get::<_, i64>(0) == base
+                && placement.get::<_, i32>(1) == 0
+                && placement.get::<_, i16>(2) == 0
+                && placement.get::<_, bool>(3)
+                && placement.get::<_, Option<i64>>(4).is_none(),
+            "completed transaction placement or filters differ"
+        );
+        let pending_count: i64 = transaction
+            .query_one(
+                "SELECT count(*) FROM public.pending_block_transactions WHERE block_hash=$1",
+                &[&hash],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            pending_count == 1,
+            "completed transaction left pending staging behind"
+        );
+
+        BlockStore::write_objects(&transaction, std::slice::from_ref(&pending)).await?;
+        let pending_count: i64 = transaction
+            .query_one(
+                "SELECT count(*) FROM public.pending_block_transactions WHERE block_hash=$1",
+                &[&hash],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            pending_count == 0,
+            "all pending transactions were not completed"
+        );
+        let membership_count: i64 = transaction
+            .query_one(
+                "SELECT count(*) FROM public.block_transactions WHERE block_hash=$1",
+                &[&hash],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            membership_count == 2,
+            "block membership does not match the header count"
+        );
+
+        let nested = make_object(
+            b"nested",
+            1,
+            1000,
+            vec![
+                (b"bundle-format".to_vec(), b"json".to_vec()),
+                (b"bundle-version".to_vec(), b"1.0.0".to_vec()),
+            ],
+        );
+        let leaf = make_object(b"leaf", 1, 200, vec![(b"Type".to_vec(), b"leaf".to_vec())]);
+        BlockStore::write_objects(&transaction, &[nested.clone(), leaf.clone()]).await?;
+        let bundle_ids: Vec<&[u8]> = vec![nested.id.as_slice(), leaf.id.as_slice()];
+        let rows = transaction
+            .query(
+                "SELECT id, key, is_bundle, metadata_complete FROM public.objects
+                 WHERE id=ANY($1::bytea[]) ORDER BY id",
+                &[&bundle_ids],
+            )
+            .await?;
+        let mut written_objects = WrittenObjects::new();
+        let mut nested_key = None;
+        let mut leaf_key = None;
+        for row in rows {
+            let id: Vec<u8> = row.get(0);
+            let key: i64 = row.get(1);
+            ensure!(
+                row.get::<_, bool>(3),
+                "bundle item metadata was not complete"
+            );
+            let expected = id == nested.id;
+            ensure!(
+                row.get::<_, bool>(2) == expected,
+                "bundle item is_bundle differs from tag semantics"
+            );
+            if expected {
+                nested_key = Some(key);
+            } else {
+                leaf_key = Some(key);
+            }
+            written_objects.insert(id, WrittenObject { key, is_new: true });
+        }
+        let nested_key = nested_key.context("missing nested bundle object")?;
+        let leaf_key = leaf_key.context("missing leaf bundle object")?;
+        let root_position: i32 = placement.get(1);
+        let locations = [
+            BundleLocation {
+                id: nested.id.clone(),
+                parent_id: root.id.clone(),
+                path: vec![96],
+                item_offset: 96,
+                item_size: 500,
+                data_offset: 1,
+                json: false,
+            },
+            BundleLocation {
+                id: leaf.id.clone(),
+                parent_id: nested.id.clone(),
+                path: vec![96, 100],
+                item_offset: 100,
+                item_size: 200,
+                data_offset: 1,
+                json: true,
+            },
+        ];
+        {
+            let mut statements = WriteStatements::default();
+            let mut sql = statements.on(&transaction);
+            let location_refs: Vec<&BundleLocation> = locations.iter().collect();
+            BlockStore::write_occurrences(
+                &mut sql,
+                &root.id,
+                root_key,
+                base,
+                root_position,
+                false,
+                &written_objects,
+                &location_refs,
+            )
+            .await?;
+        }
+        let placed: Vec<(i64, i16, bool)> = transaction
+            .query(
+                "SELECT p.object_key, p.kind, o.is_bundle FROM public.canonical_placements p
+                 JOIN public.objects o ON o.key=p.object_key
+                 WHERE p.object_key=ANY($1::bigint[]) ORDER BY p.object_key",
+                &[&vec![nested_key, leaf_key]],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((row.get(0), row.get(1), row.get(2))))
+            .collect::<Result<_>>()?;
+        ensure!(placed.len() == 2, "bundle items did not get placements");
+        ensure!(
+            placed
+                .iter()
+                .any(|&(key, kind, flag)| key == nested_key && kind == 1 && flag)
+                && placed
+                    .iter()
+                    .any(|&(key, kind, flag)| key == leaf_key && kind == 1 && !flag),
+            "nested bundle placement flags differ"
+        );
+
+        let after_bundles: serde_json::Value = serde_json::from_str(
+            transaction
+                .query_one(BlockStore::BUNDLE_TOTALS, &[])
+                .await?
+                .get(0),
+        )?;
+        let after_status: serde_json::Value = serde_json::from_str(
+            transaction
+                .query_one(BlockStore::STATUS_PROGRESS, &[])
+                .await?
+                .get(0),
+        )?;
+        ensure!(
+            after_status["transactions"]["complete"].as_u64().unwrap()
+                == before_status["transactions"]["complete"].as_u64().unwrap() + 2
+                && after_status["transactions"]["pending"].as_u64()
+                    == before_status["transactions"]["pending"].as_u64()
+                && after_status["bundles"]["items"].as_u64().unwrap()
+                    == before_status["bundles"]["items"].as_u64().unwrap() + 2,
+            "incremental status totals changed"
+        );
+        ensure!(
+            after_bundles["discovered_roots"].as_u64().unwrap()
+                == before_bundles["discovered_roots"].as_u64().unwrap() + 1
+                && after_bundles["discovered_bytes"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u128>()?
+                    == before_bundles["discovered_bytes"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u128>()?
+                        + 1000
+                && after_bundles["nested_bundles"].as_u64().unwrap()
+                    == before_bundles["nested_bundles"].as_u64().unwrap() + 1,
+            "incremental bundle totals changed"
+        );
+
+        let reorg_height = base + 1;
+        let reorg_hash: Vec<u8> = {
+            let mut hash =
+                crate::sha256(&[b"append-only-reorg", &reorg_height.to_be_bytes()]).to_vec();
+            hash.extend_from_slice(&[0; 16]);
+            hash
+        };
+        transaction
+            .execute(
+                "INSERT INTO public.blocks(height,hash,tx_root,weave_size)
+                 VALUES($1,$2,$3,200000)",
+                &[&reorg_height, &reorg_hash, &vec![0u8; 32]],
+            )
+            .await?;
+        transaction
+            .execute(
+                "INSERT INTO public.canonical_blocks(height,block_hash) VALUES($1,$2)",
+                &[&reorg_height, &reorg_hash],
+            )
+            .await?;
+        transaction
+            .execute(
+                "UPDATE public.block_index_state SET imported_through=$1,
+                 checkpoint_height=greatest(checkpoint_height,$1) WHERE singleton",
+                &[&reorg_height],
+            )
+            .await?;
+        let reorg_block = IndexBlock {
+            height: u64::try_from(reorg_height)?,
+            hash: reorg_hash.clone(),
+            previous_hash: None,
+            tx_root: vec![0; 32],
+            weave_size: 200000,
+        };
+        let reorg_pending = make_object(b"reorg-pending", 0, 10, Vec::new());
+        BlockStore::write_block_metadata(
+            &transaction,
+            &reorg_block,
+            78,
+            std::slice::from_ref(&reorg_pending.id),
+        )
+        .await?;
+        let staged: i64 = transaction
+            .query_one(
+                "SELECT count(*) FROM public.pending_block_transactions WHERE block_hash=$1",
+                &[&reorg_hash],
+            )
+            .await?
+            .get(0);
+        ensure!(staged == 1, "reorg fixture was not staged");
+        transaction
+            .execute(
+                "UPDATE public.block_index_state SET imported_through=$1 WHERE singleton",
+                &[&base],
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM public.canonical_blocks WHERE height=$1",
+                &[&reorg_height],
+            )
+            .await?;
+        let remaining: i64 = transaction
+            .query_one(
+                "SELECT count(*) FROM public.pending_block_transactions WHERE block_hash=$1",
+                &[&reorg_hash],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            remaining == 0,
+            "rewind did not cascade pending staging rows"
+        );
+        transaction.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires schema 28 in ar_io_rust_test; all changes roll back"]
+    async fn append_only_objects_migration_moves_incomplete_stubs() -> Result<()> {
+        let mut store = BlockStore::connect(&std::env::var("DATABASE_URL")?).await?;
+        ensure!(
+            store
+                .client
+                .query_one("SELECT current_database()", &[])
+                .await?
+                .get::<_, String>(0)
+                == "ar_io_rust_test",
+            "requires the dedicated test database"
+        );
+        let transaction = store.client.transaction().await?;
+        transaction
+            .batch_execute("SET LOCAL statement_timeout='15s'; SET LOCAL lock_timeout='2s'")
+            .await?;
+        let complete_row = transaction
+            .query_opt(
+                "SELECT key, xmin::text FROM public.objects WHERE metadata_complete
+                 ORDER BY key LIMIT 1",
+                &[],
+            )
+            .await?;
+        transaction
+            .batch_execute(
+                "DROP TABLE public.pending_block_transactions;
+                 CREATE INDEX objects_pending_status
+                     ON public.objects(kind,key) INCLUDE(id) WHERE NOT metadata_complete;
+                 DELETE FROM public.ar_io_schema_migrations WHERE version=28;",
+            )
+            .await?;
+        let base: i64 = transaction
+            .query_one(
+                "SELECT coalesce(max(height),0)+1000 FROM public.canonical_blocks",
+                &[],
+            )
+            .await?
+            .get(0);
+        let mut hash = crate::sha256(&[b"migration-028", &base.to_be_bytes()]).to_vec();
+        hash.extend_from_slice(&[7; 16]);
+        transaction
+            .execute(
+                "INSERT INTO public.blocks(height,hash,tx_root,weave_size,timestamp)
+                 VALUES($1,$2,$3,0,1)",
+                &[&base, &hash, &vec![0u8; 32]],
+            )
+            .await?;
+        transaction
+            .execute(
+                "INSERT INTO public.canonical_blocks(height,block_hash,metadata_complete)
+                 VALUES($1,$2,true)",
+                &[&base, &hash],
+            )
+            .await?;
+        let stub_id = crate::sha256(&[b"migration-028-stub", &base.to_be_bytes()]).to_vec();
+        let stub_key: i64 = transaction
+            .query_one(
+                "INSERT INTO public.objects(id,kind) VALUES($1,0) RETURNING key",
+                &[&stub_id],
+            )
+            .await?
+            .get(0);
+        transaction
+            .execute(
+                "INSERT INTO public.block_transactions(block_hash,position,object_key)
+                 VALUES($1,0,$2)",
+                &[&hash, &stub_key],
+            )
+            .await?;
+        transaction
+            .execute(
+                "INSERT INTO public.canonical_placements(object_key,block_height,position,kind,id)
+                 VALUES($1,$2,0,0,$3)",
+                &[&stub_key, &base, &stub_id],
+            )
+            .await?;
+        transaction
+            .batch_execute(include_str!("../migrations/028_append_only_objects.sql"))
+            .await
+            .context("migration 028 failed on incomplete stubs")?;
+        let pending = transaction
+            .query_opt(
+                "SELECT block_hash, block_height, position, id
+                 FROM public.pending_block_transactions
+                 WHERE block_hash=$1 AND position=0",
+                &[&hash],
+            )
+            .await?
+            .context("incomplete stub membership was not moved to pending staging")?;
+        ensure!(
+            pending.get::<_, i64>(1) == base
+                && pending.get::<_, i32>(2) == 0
+                && pending.get::<_, Vec<u8>>(3) == stub_id,
+            "pending staging row differs"
+        );
+        let remaining: i64 = transaction
+            .query_one(
+                "SELECT (SELECT count(*) FROM public.objects WHERE id=$1)
+                      + (SELECT count(*) FROM public.block_transactions WHERE block_hash=$2)
+                      + (SELECT count(*) FROM public.canonical_placements WHERE object_key=$3)",
+                &[&stub_id, &hash, &stub_key],
+            )
+            .await?
+            .get(0);
+        ensure!(remaining == 0, "incomplete stub rows were not removed");
+        let dropped: bool = transaction
+            .query_one(
+                "SELECT to_regclass('public.objects_pending_status') IS NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        ensure!(dropped, "objects_pending_status index was not dropped");
+        let recorded: bool = transaction
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM public.ar_io_schema_migrations
+                 WHERE version=28 AND name='028_append_only_objects')",
+                &[],
+            )
+            .await?
+            .get(0);
+        ensure!(recorded, "migration was not recorded");
+        if let Some(row) = complete_row {
+            let key: i64 = row.get(0);
+            let xmin: String = row.get(1);
+            let after = transaction
+                .query_opt(
+                    "SELECT xmin::text FROM public.objects WHERE key=$1",
+                    &[&key],
+                )
+                .await?
+                .context("complete object row was removed")?;
+            ensure!(
+                after.get::<_, String>(0) == xmin,
+                "complete object row was rewritten"
+            );
+        }
+        transaction.rollback().await?;
+        Ok(())
     }
 }
