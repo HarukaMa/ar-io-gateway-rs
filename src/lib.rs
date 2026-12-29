@@ -16,6 +16,7 @@ mod profiling;
 pub mod server;
 mod shared;
 mod streaming;
+pub mod tag_index;
 mod transactions;
 
 use profiling::{Stage, measure};
