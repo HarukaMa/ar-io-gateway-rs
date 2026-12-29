@@ -568,14 +568,25 @@ impl EpochCranker {
 
     async fn send_batch(
         &self,
-        mut instructions: Vec<Instruction>,
+        instructions: Vec<Instruction>,
         max_cu: u32,
         tables: &[AddressTableLookupInput],
     ) -> Result<Confirmed> {
+        self.send_batch_with_min_slot(instructions, max_cu, tables, None)
+            .await
+    }
+
+    async fn send_batch_with_min_slot(
+        &self,
+        mut instructions: Vec<Instruction>,
+        max_cu: u32,
+        tables: &[AddressTableLookupInput],
+        min_slot: Option<u64>,
+    ) -> Result<Confirmed> {
         let value = self
-            .simulate_batch(&mut instructions, max_cu, tables, None)
+            .simulate_batch(&mut instructions, max_cu, tables, min_slot)
             .await?;
-        self.submit_simulated(instructions, max_cu, tables, &value)
+        self.submit_simulated(instructions, max_cu, tables, &value, min_slot)
             .await
     }
 
@@ -628,6 +639,7 @@ impl EpochCranker {
         max_cu: u32,
         tables: &[AddressTableLookupInput],
         value: &Value,
+        min_slot: Option<u64>,
     ) -> Result<Confirmed> {
         instructions[0] = set_compute_unit_limit(simulated_units(value, max_cu)?);
         let latest: Value = self
@@ -640,15 +652,14 @@ impl EpochCranker {
             .parse()?;
         let wire = compile_and_sign_v0_tx(&self.signer, hash.to_bytes(), &instructions, tables)?;
         let signature = bs58::encode(&wire[1..65]).into_string();
+        let mut config =
+            json!({"encoding":"base64","preflightCommitment":"confirmed","maxRetries":3});
+        if let Some(slot) = min_slot {
+            config["minContextSlot"] = json!(slot);
+        }
         let returned: String = self
             .rpc
-            .rpc(
-                "sendTransaction",
-                json!([
-                    STANDARD.encode(wire),
-                    {"encoding":"base64","preflightCommitment":"confirmed","maxRetries":3}
-                ]),
-            )
+            .rpc("sendTransaction", json!([STANDARD.encode(wire), config]))
             .await?;
         ensure!(
             returned == signature,
@@ -793,7 +804,7 @@ impl EpochCranker {
         Ok((newest_slot_hash(&info.data, context)?, context))
     }
 
-    async fn create_table(&self, addresses: Vec<Pubkey>) -> Result<AddressTableLookupInput> {
+    async fn create_table(&self, addresses: Vec<Pubkey>) -> Result<(AddressTableLookupInput, u64)> {
         let mut retried = false;
         let table_key = loop {
             let (slot, context) = self.recent_lookup_slot().await?;
@@ -807,7 +818,7 @@ impl EpochCranker {
                 retried = true;
                 continue;
             }
-            self.submit_simulated(instructions, 60000, &[], &value)
+            self.submit_simulated(instructions, 60000, &[], &value, None)
                 .await?;
             break table_key;
         };
@@ -815,17 +826,21 @@ impl EpochCranker {
             self.send(ix_extend_lookup_table(self.payer, table_key, batch)?, 60000)
                 .await?;
         }
-        timeout(Duration::from_secs(45), async {
+        let min_slot = timeout(Duration::from_secs(45), async {
             loop {
-                if let Some(info) = self.rpc.get_account_info(&table_key, "finalized").await? {
+                if let Some((info, context_slot)) = self
+                    .rpc
+                    .get_account_info_with_slot(&table_key, "finalized")
+                    .await?
+                {
                     ensure!(info.owner == ALT_PROGRAM_ID, "wrong lookup table owner");
                     let table = AddressLookupTable::decode(&info.data)?;
                     ensure!(
                         table.authority == Some(self.payer) && table.deactivation_slot == u64::MAX,
                         "inactive lookup table"
                     );
-                    if table.addresses == addresses {
-                        return Ok::<_, anyhow::Error>(());
+                    if table.addresses == addresses && context_slot > table.last_extended_slot {
+                        return Ok::<_, anyhow::Error>(table.last_extended_slot + 1);
                     }
                 }
                 sleep(Duration::from_millis(800)).await;
@@ -833,10 +848,13 @@ impl EpochCranker {
         })
         .await
         .context("lookup table activation timed out")??;
-        Ok(AddressTableLookupInput {
-            table_key,
-            addresses,
-        })
+        Ok((
+            AddressTableLookupInput {
+                table_key,
+                addresses,
+            },
+            min_slot,
+        ))
     }
 
     async fn prescribe(&self, epoch: &Epoch, count: u8) -> Result<String> {
@@ -856,9 +874,9 @@ impl EpochCranker {
         )?;
         remaining.push(names);
         if remaining.len() > 24 {
-            let table = self.create_table(remaining).await?;
+            let (table, min_slot) = self.create_table(remaining).await?;
             return Ok(self
-                .send_batch(vec![ix], LIFECYCLE_CU, &[table])
+                .send_batch_with_min_slot(vec![ix], LIFECYCLE_CU, &[table], Some(min_slot))
                 .await?
                 .signature);
         }
@@ -2019,6 +2037,9 @@ mod tests {
         simulations: VecDeque<Value>,
         attempts: Vec<(u64, Vec<u8>)>,
         lookups: Vec<u8>,
+        table_last_extended_slot: u64,
+        table_contexts: VecDeque<u64>,
+        send_slots: Vec<Option<u64>>,
         advance: bool,
         reject_once: bool,
     }
@@ -2050,6 +2071,7 @@ mod tests {
             let mut raw = vec![0; 56];
             raw[0] = 1;
             raw[4..12].fill(255);
+            raw[12..20].copy_from_slice(&m.table_last_extended_slot.to_le_bytes());
             raw[21] = 1;
             raw[22..54].copy_from_slice(payer.as_ref());
             raw.extend_from_slice(&m.lookups);
@@ -2071,7 +2093,16 @@ mod tests {
                     .pop_front()
                     .unwrap_or_else(|| slot_hashes(126, 123))
             }
-            "getAccountInfo" => json!({"value":account(&m,&p[0])}),
+            "getAccountInfo" => {
+                let payer = address(&SigningKey::from_bytes(&[7; 32]));
+                let table_key = lookup_table_pda(&payer, 123).unwrap().0.to_string();
+                let slot = if p[0].as_str() == Some(table_key.as_str()) {
+                    m.table_contexts.pop_front().unwrap_or(126)
+                } else {
+                    126
+                };
+                json!({"context":{"slot":slot},"value":account(&m,&p[0])})
+            }
             "getMultipleAccounts" => {
                 json!({"value":p[0].as_array().unwrap().iter().map(|k|account(&m,k)).collect::<Vec<_>>()})
             }
@@ -2139,6 +2170,7 @@ mod tests {
                     }
                 }
                 m.txs.push(wire);
+                m.send_slots.push(p[1]["minContextSlot"].as_u64());
                 if std::mem::take(&mut m.reject_once) {
                     return Json(json!({"error":{"message":"InvalidGatewayAccount"}}));
                 }
@@ -2260,7 +2292,7 @@ mod tests {
             m.slot_hashes.push_back(slot_hashes(118, 111));
             m.simulations.push_back(stale_simulation(118, 111));
         }
-        let table = worker.create_table(vec![worker.payer]).await?;
+        let (table, _) = worker.create_table(vec![worker.payer]).await?;
         assert_eq!(table.table_key, lookup_table_pda(&worker.payer, 123)?.0);
         let wire = |slot, units, hash| {
             compile_and_sign_v0_tx(
@@ -2284,6 +2316,30 @@ mod tests {
         );
         assert_eq!(m.txs.len(), 2);
         assert_eq!(m.txs[0], wire(123, 24000, [3; 32])?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lookup_table_waits_for_activation_slot_and_pins_prescription() -> Result<()> {
+        let (state, mut worker) = fixture().await?;
+        let key = epoch_pda(&worker.cfg.ids.gar, 7)?.0;
+        {
+            let mut m = state.lock();
+            m.table_last_extended_slot = 50;
+            m.table_contexts.extend([50, 51]);
+            let mut data = epoch(7, 24);
+            data[128] = 1;
+            m.accounts.insert(key, data);
+        }
+        let s = EpochSettings::decode(&settings(8))?;
+        assert_eq!(worker.crank_epoch_step(&s, 400).await?.action, "prescribe");
+        let m = state.lock();
+        // The finalized read at slot 50 matched every address but not activation.
+        assert!(m.table_contexts.is_empty());
+        assert_eq!(m.txs.len(), 4);
+        assert_eq!(m.attempts.len(), 2);
+        assert_eq!(m.attempts[1].0, 51);
+        assert_eq!(m.send_slots, [None, None, None, Some(51)]);
         Ok(())
     }
 

@@ -881,6 +881,93 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn existing_report_lookup_is_scoped_by_observer_address() -> Result<()> {
+        let lookups = Arc::new(Mutex::new(Vec::new()));
+        let seen = lookups.clone();
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let saved = posted.clone();
+        let existing = B64.encode([3; 32]);
+        let existing_id = existing.clone();
+        let url = mock(
+            Router::new()
+                .route(
+                    "/graphql",
+                    post(move |Json(body): Json<Value>| {
+                        let seen = seen.clone();
+                        let existing = existing.clone();
+                        async move {
+                            let tags = body["variables"]["tags"].clone();
+                            let observer = tags
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|tag| tag["name"].as_str() == Some("AR-IO-Observer-Address"))
+                                .and_then(|tag| tag["values"][0].as_str())
+                                .unwrap()
+                                .to_owned();
+                            seen.lock().unwrap().push(tags);
+                            let edges = if observer == "observer-a" {
+                                json!([{"node":{"id":existing}}])
+                            } else {
+                                json!([])
+                            };
+                            Json(json!({"data":{"transactions":{"edges":edges}}}))
+                        }
+                    }),
+                )
+                .route("/tx_anchor", get(|| async { B64.encode([8; 48]) }))
+                .route("/price/{size}", get(|| async { "456" }))
+                .route(
+                    "/tx",
+                    post(move |Json(tx): Json<Value>| {
+                        let saved = saved.clone();
+                        async move {
+                            saved.lock().unwrap().push(tx);
+                            StatusCode::OK
+                        }
+                    }),
+                ),
+        )
+        .await?;
+        let sink = ArweaveReportSink::new(url.clone(), url, wallet(), None)?;
+        let directory = tempfile::tempdir()?;
+        let mut first = report();
+        first.observer_address = "observer-a".into();
+        let (_, first_id) = sink.save_report(first, directory.path()).await?;
+        assert_eq!(first_id, existing_id);
+        assert!(posted.lock().unwrap().is_empty());
+
+        let mut second = report();
+        second.observer_address = "observer-b".into();
+        let (_, second_id) = sink.save_report(second, directory.path()).await?;
+        let posted = posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_ne!(second_id, existing_id);
+        assert_eq!(posted[0]["id"].as_str(), Some(second_id.as_str()));
+
+        let lookups = lookups.lock().unwrap();
+        assert_eq!(lookups.len(), 2);
+        let observer_tag = |tags: &Value| {
+            tags.as_array()
+                .unwrap()
+                .iter()
+                .find(|tag| tag["name"].as_str() == Some("AR-IO-Observer-Address"))
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            observer_tag(&lookups[0]),
+            json!({"name":"AR-IO-Observer-Address","values":["observer-a"]})
+        );
+        assert_eq!(
+            observer_tag(&lookups[1]),
+            json!({"name":"AR-IO-Observer-Address","values":["observer-b"]})
+        );
+        assert_ne!(lookups[0], lookups[1]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn graphql_errors_with_empty_edges_do_not_start_upload() -> Result<()> {
         let graphql = mock(Router::new().route(
             "/graphql",

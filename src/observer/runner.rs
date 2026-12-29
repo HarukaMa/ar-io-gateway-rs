@@ -455,14 +455,24 @@ impl IdentityRunner {
             }
         }
         if !state.pending_observations.is_empty() && state.prescribed_names.is_empty() {
-            let prescribed = if let Some(names) = epoch.prescribed.get() {
-                names
-            } else {
-                let names = rpc.fetch_prescribed_names(index).await?;
-                if names.is_empty() {
-                    return Ok(());
-                }
-                epoch.prescribed.get_or_init(|| async { names }).await
+            enum PrescribedLookup {
+                Empty,
+                Error(anyhow::Error),
+            }
+            let prescribed = match epoch
+                .prescribed
+                .get_or_try_init(|| async {
+                    match rpc.fetch_prescribed_names(index).await {
+                        Ok(names) if names.is_empty() => Err(PrescribedLookup::Empty),
+                        Ok(names) => Ok(names),
+                        Err(error) => Err(PrescribedLookup::Error(error)),
+                    }
+                })
+                .await
+            {
+                Ok(names) => names,
+                Err(PrescribedLookup::Empty) => return Ok(()),
+                Err(PrescribedLookup::Error(error)) => return Err(error),
             };
             if state.chosen_names.is_empty() {
                 let names = epoch
@@ -795,7 +805,7 @@ mod tests {
         Engine,
         engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     };
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signature, SigningKey};
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
 
@@ -974,11 +984,11 @@ mod tests {
             .route("/price/{size}", get(|| async { "456" }))
             .route(
                 "/tx",
-                post(move |Json(tx): Json<Value>| async move {
-                    saved
-                        .lock()
-                        .unwrap()
-                        .push(tx["id"].as_str().unwrap().to_owned());
+                post(move |Json(tx): Json<Value>| {
+                    let saved = saved.clone();
+                    async move {
+                        saved.lock().unwrap().push(tx);
+                    }
                 }),
             )
             .route(
@@ -1045,32 +1055,102 @@ mod tests {
         for (runner, chosen) in observer.runners.iter().zip(choices) {
             assert_eq!(runner.state.as_ref().unwrap().chosen_names, chosen);
         }
-        let state = observer.runners[0].state.as_mut().unwrap();
-        assert_eq!(state.pending_observations.len(), 3);
-        state.pending_observations.clear();
-        state.window_start = 0.;
-        state.window_end = 1.;
-        state
-            .gateway_observations
-            .insert("host".into(), vec![GatewayAssessment::default()]);
+        for (runner, pass) in observer.runners[..2].iter_mut().zip([true, false]) {
+            let state = runner.state.as_mut().unwrap();
+            assert_eq!(state.pending_observations.len(), 3);
+            state.pending_observations.clear();
+            state.window_start = 0.;
+            state.window_end = 1.;
+            state.gateway_observations.insert(
+                "host".into(),
+                vec![GatewayAssessment {
+                    pass,
+                    ..Default::default()
+                }],
+            );
+        }
         observer.cycle().await?;
         observer.cycle().await?;
-        let runner = &observer.runners[0];
-        let report = ObserverReport::from_json(&fs::read(runner.reports.join("epoch-42.json"))?)?;
-        assert_eq!(report.observer_address, runner.wallet);
-        assert!(!runner.reports.join("epoch-42-dry-run.json").exists());
-        assert!(
-            ObservationState::load(&runner.directory)?
-                .unwrap()
-                .report_submitted
-        );
-        let ids = uploads.lock().unwrap();
+
+        let mut report_paths = BTreeSet::new();
+        let mut reports = Vec::new();
+        for (runner, seed) in observer.runners[..2].iter().zip([7u8, 8]) {
+            let base = dir.path().join(format!("h{seed}.test"));
+            assert_eq!(runner.directory, base.join("observer"));
+            assert_eq!(runner.reports, base.join("reports"));
+            let report_path = runner.reports.join("epoch-42.json");
+            assert!(!runner.reports.join("epoch-42-dry-run.json").exists());
+            assert!(report_paths.insert(report_path.clone()));
+            let report = ObserverReport::from_json(&fs::read(&report_path)?)?;
+            assert_eq!(report.observer_address, runner.wallet);
+            assert!(
+                ObservationState::load(&runner.directory)?
+                    .unwrap()
+                    .report_submitted
+            );
+            reports.push(report);
+        }
+        assert_eq!(report_paths.len(), 2);
+        assert!(reports[0].gateway_assessments["host"].rounds[0].pass);
+        assert!(!reports[1].gateway_assessments["host"].rounds[0].pass);
+
+        let uploads = uploads.lock().unwrap();
         let wires = submitted.lock().unwrap();
-        assert_eq!((ids.len(), wires.len()), (1, 1));
-        let ix = &wires[0][wires[0].len() - 425..];
-        assert_eq!(&ix[..8], &[211, 24, 3, 224, 44, 64, 165, 119]);
-        assert_eq!(&ix[8..16], &42u64.to_le_bytes());
-        assert_eq!(URL_SAFE_NO_PAD.encode(&ix[393..]), ids[0]);
+        assert_eq!((uploads.len(), wires.len()), (2, 2));
+        let report_ids: BTreeSet<_> = uploads
+            .iter()
+            .map(|tx| tx["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(report_ids.len(), 2);
+        let tag_name = URL_SAFE_NO_PAD.encode("AR-IO-Observer-Address");
+        let mut upload_observers = BTreeMap::new();
+        for tx in uploads.iter() {
+            let id = tx["id"].as_str().unwrap();
+            let tag = tx["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tag| tag["name"].as_str() == Some(tag_name.as_str()))
+                .unwrap();
+            let address =
+                String::from_utf8(URL_SAFE_NO_PAD.decode(tag["value"].as_str().unwrap())?)?;
+            upload_observers.insert(id.to_owned(), address);
+        }
+        assert_eq!(upload_observers.len(), 2);
+        let mut wire_reports = BTreeSet::new();
+        let mut submitted_wallets = BTreeSet::new();
+        for wire in wires.iter() {
+            assert_eq!(wire[0], 1);
+            let ix = &wire[wire.len() - 425..];
+            assert_eq!(&ix[..8], &[211, 24, 3, 224, 44, 64, 165, 119]);
+            assert_eq!(&ix[8..16], &42u64.to_le_bytes());
+            let report_id = URL_SAFE_NO_PAD.encode(&ix[393..]);
+            assert!(wire_reports.insert(report_id.clone()));
+            let address = upload_observers
+                .get(&report_id)
+                .with_context(|| format!("wire report id {report_id} has no upload"))?;
+            let runner_index = observer.runners[..2]
+                .iter()
+                .position(|runner| runner.wallet.as_str() == address.as_str())
+                .with_context(|| format!("upload observer {address} is not a runner"))?;
+            let runner = &observer.runners[runner_index];
+            assert!(submitted_wallets.insert(runner.wallet.clone()));
+            let seed = [7u8, 8][runner_index];
+            SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .verify_strict(&wire[65..], &Signature::from_bytes(wire[1..65].try_into()?))?;
+            let report =
+                ObserverReport::from_json(&fs::read(runner.reports.join("epoch-42.json"))?)?;
+            assert_eq!(report.observer_address, runner.wallet);
+        }
+        assert_eq!(wire_reports, report_ids);
+        assert_eq!(
+            submitted_wallets,
+            observer.runners[..2]
+                .iter()
+                .map(|runner| runner.wallet.clone())
+                .collect()
+        );
         server.abort();
         Ok(())
     }

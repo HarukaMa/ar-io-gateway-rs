@@ -598,6 +598,17 @@ struct AccountResult<T> {
 }
 
 #[derive(Deserialize)]
+struct SlotContext {
+    slot: u64,
+}
+
+#[derive(Deserialize)]
+struct ContextAccountResult<T> {
+    context: SlotContext,
+    value: T,
+}
+
+#[derive(Deserialize)]
 pub(super) struct ProgramAccount {
     pub(super) pubkey: String,
     pub(super) account: EncodedAccount,
@@ -675,6 +686,26 @@ impl SolanaObserverClient {
             )
             .await?;
         result.value.map(EncodedAccount::decode).transpose()
+    }
+
+    pub async fn get_account_info_with_slot(
+        &self,
+        address: &Pubkey,
+        commitment: &str,
+    ) -> Result<Option<(AccountInfo, u64)>> {
+        let result: ContextAccountResult<Option<EncodedAccount>> = self
+            .rpc(
+                "getAccountInfo",
+                json!([
+                    address.to_string(),{"encoding":"base64","commitment":commitment}
+                ]),
+            )
+            .await?;
+        result
+            .value
+            .map(EncodedAccount::decode)
+            .transpose()
+            .map(|account| account.map(|account| (account, result.context.slot)))
     }
 
     pub async fn get_multiple_accounts(
@@ -1183,7 +1214,14 @@ mod tests {
         for name in ["", "ab_cd", "-", "foo/bar", "example"] {
             assert!(is_valid_arns_hostname(name));
         }
-        for name in ["xn--", "xn--g1h4420f", "bad name", "[abc"] {
+        for name in [
+            "xn--",
+            "xn--g1h4420f",
+            "xn--vuh",
+            "xn--l-ogabv1d4hpmla7ou911y",
+            "bad name",
+            "[abc",
+        ] {
             assert!(!is_valid_arns_hostname(name));
         }
         let program = &ARIO_ARNS_PROGRAM_ID;
