@@ -79,6 +79,14 @@ impl TagIndex {
         &self.manifest
     }
 
+    pub fn watermark_object_key(&self) -> i64 {
+        self.manifest.watermark_object_key
+    }
+
+    pub fn stable_height(&self) -> i64 {
+        self.manifest.stable_height
+    }
+
     pub fn query(&self, query: &TagQuery) -> Result<Vec<TagMatch>> {
         if query.limit == 0 || query.groups.iter().any(|group| group.pairs.is_empty()) {
             return Ok(Vec::new());

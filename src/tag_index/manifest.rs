@@ -35,6 +35,17 @@ impl TagIndexPaths {
         }
     }
 
+    pub fn from_env() -> Option<Self> {
+        let ssd_dir = std::env::var("AR_IO_TAG_INDEX_SSD_DIR")
+            .ok()
+            .filter(|value| !value.is_empty())?;
+        let hdd_dir = std::env::var("AR_IO_TAG_INDEX_HDD_DIR")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| ssd_dir.clone());
+        Some(Self::new(ssd_dir, hdd_dir))
+    }
+
     pub fn manifest_path(&self) -> PathBuf {
         self.ssd_dir.join("manifest.json")
     }

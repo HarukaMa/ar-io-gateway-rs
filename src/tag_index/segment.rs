@@ -30,7 +30,7 @@ const POST_HEADER_LEN: usize = 8;
 const POST_STREAM_HEADER_LEN: usize = 4;
 const POST_BLOCK_META_LEN: usize = 8 + 8 + 4 + 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlacementKey {
     pub block_height: i64,
     pub position: i32,

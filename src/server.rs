@@ -681,6 +681,53 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
             cache_state.gateway.maintain_content_cache().await;
         });
     }
+    if state.gateway.block_store.is_some()
+        && tag_index_sync_enabled()
+        && crate::tag_index::TagIndexPaths::from_env().is_some()
+    {
+        let sync_config = crate::tag_index::TagIndexBuildConfig::from_env()?;
+        let sync_state = state.clone();
+        refresh_tasks.spawn(async move {
+            let mut ticks = interval(Duration::from_secs(30));
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut last_progress = None;
+            loop {
+                ticks.tick().await;
+                let Some(store) = sync_state.gateway.block_store.as_ref() else {
+                    break;
+                };
+                let result = match store.reconnect().await {
+                    Ok(connection) => {
+                        crate::tag_index::build_or_catch_up_tag_index(
+                            connection.client(),
+                            &sync_config,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(report) => {
+                        let progress = (report.watermark_object_key, report.stable_height);
+                        if last_progress != Some(progress) || report.written_segments > 0 {
+                            eprintln!(
+                                "tag index sync: watermark {} (high {}), stable_height {}, indexed {}, scanned {}, segments +{}, compactions {}",
+                                report.watermark_object_key,
+                                report.high_object_key,
+                                report.stable_height,
+                                report.indexed_docs,
+                                report.scanned_rows,
+                                report.written_segments,
+                                report.compactions,
+                            );
+                            last_progress = Some(progress);
+                        }
+                    }
+                    Err(error) => eprintln!("tag index sync failed: {error:#}"),
+                }
+            }
+        });
+    }
     let app = Router::new()
         .merge(crate::database::graphql::router(
             state.gateway.block_store.clone(),
@@ -737,6 +784,12 @@ pub async fn serve(gateway: Gateway, config: ServerConfig) -> Result<()> {
         .context("HTTP server failed");
     refresh_tasks.shutdown().await;
     result
+}
+
+fn tag_index_sync_enabled() -> bool {
+    std::env::var("AR_IO_TAG_INDEX_SYNC")
+        .map(|value| !value.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
 }
 
 fn http_profile(request: &Request<Body>, budget: &Semaphore) -> Option<Arc<Profile>> {

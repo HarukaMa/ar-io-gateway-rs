@@ -2,6 +2,11 @@ use super::*;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
+use crate::tag_index::{
+    TagIndexBuildConfig, TagIndexHandle, TagIndexManifest, TagIndexPaths,
+    build_or_catch_up_tag_index,
+};
+
 #[tokio::test]
 async fn graphql_http_responses_disable_caching_on_success_and_errors() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -154,6 +159,7 @@ async fn paused_tag_filters_reject_variables_and_aliases_before_database_access(
         source: None,
         tag_search_enabled: false,
         filter_indexes_enabled: false,
+        tag_index: None,
         connection: Mutex::new(None),
         remaining_bytes: AtomicUsize::new(MAX_RESULT_BYTES),
     });
@@ -296,6 +302,7 @@ async fn graphql_filters_cursors_and_metadata_match_gateway_contract() -> Result
         source: None,
         tag_search_enabled: true,
         filter_indexes_enabled: true,
+        tag_index: None,
         connection: Mutex::new(Some(store)),
         remaining_bytes: AtomicUsize::new(MAX_RESULT_BYTES),
     });
@@ -864,6 +871,7 @@ async fn graphql_id_only_queries_do_not_wait_for_unrequested_tags() -> Result<()
         source: Some(Arc::new(store)),
         tag_search_enabled: true,
         filter_indexes_enabled: false,
+        tag_index: None,
         connection: Mutex::new(None),
         remaining_bytes: AtomicUsize::new(MAX_RESULT_BYTES),
     });
@@ -930,5 +938,542 @@ async fn graphql_id_only_queries_do_not_wait_for_unrequested_tags() -> Result<()
             && tagged["transactions"]["edges"][0]["node"]["selected"] == json!(expected),
         "aliased or fragmented tag selection differs"
     );
+    Ok(())
+}
+
+async fn insert_object_tags(store: &BlockStore, key: i64, tags: &[(&str, &str)]) -> Result<()> {
+    for (name, value) in tags {
+        let mut dictionary = Vec::new();
+        for (table, bytes) in [
+            ("tag_names", name.as_bytes()),
+            ("tag_values", value.as_bytes()),
+        ] {
+            let lookup = if table == "tag_values" {
+                "SELECT key FROM public.tag_values
+                 WHERE public.object_id_prefix(sha256(value))=public.object_id_prefix(sha256($1::bytea))
+                   AND value=$1"
+            } else {
+                "SELECT key FROM public.tag_names WHERE sha256(value)=sha256($1::bytea) AND value=$1"
+            };
+            let rows = store.client.query(lookup, &[&bytes]).await?;
+            let key: i64 = if let Some(row) = rows.first() {
+                row.get(0)
+            } else {
+                store
+                    .client
+                    .query_one(
+                        &format!("INSERT INTO public.{table}(value) VALUES($1) RETURNING key"),
+                        &[&bytes],
+                    )
+                    .await?
+                    .get(0)
+            };
+            dictionary.push(key);
+        }
+        store
+            .client
+            .execute(
+                "INSERT INTO public.object_tags(object_key,refs) VALUES($1,int8send($2::bigint)||int8send($3::bigint))
+                 ON CONFLICT(object_key) DO UPDATE SET refs=object_tags.refs||EXCLUDED.refs",
+                &[&key, &dictionary[0], &dictionary[1]],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+const TAG_PAGE_QUERY: &str = r#"
+query($tags:[TagFilter!],$after:String,$sort:SortOrder,$first:Int){
+  transactions(tags:$tags,after:$after,sort:$sort,first:$first){
+    pageInfo{hasNextPage}
+    edges{cursor node{id anchor signature recipient owner{address key} fee{winston ar}
+      quantity{winston ar} data{size type} block{id height timestamp previous}
+      parent{id} bundledIn{id} tags{name value}}}
+  }
+}"#;
+
+const TAG_COMBINED_QUERY: &str = r#"
+query($tags:[TagFilter!],$owners:[String!],$recipients:[String!],$parent:[ID!],
+      $block:BlockFilter,$sort:SortOrder,$first:Int,$after:String){
+  withParent: transactions(tags:$tags,owners:$owners,recipients:$recipients,bundledIn:$parent,
+    block:$block,sort:$sort,first:$first,after:$after){...Page}
+  l1: transactions(tags:$tags,owners:$owners,recipients:$recipients,bundledIn:null,
+    block:$block,sort:$sort,first:$first,after:$after){...Page}
+  all: transactions(tags:$tags,owners:$owners,recipients:$recipients,
+    block:$block,sort:$sort,first:$first,after:$after){...Page}
+}
+fragment Page on TransactionConnection {
+  pageInfo{hasNextPage}
+  edges{cursor node{id tags{name value} owner{address key} parent{id} bundledIn{id} block{height}}}
+}"#;
+
+async fn run_tag_index_parity_suite(
+    schema: &Schema,
+    db: &Arc<RequestDb>,
+    app_name: &str,
+    shape_name: &str,
+    owner_key: &str,
+    recipient: &str,
+    other_recipient: &str,
+    parent_id: &str,
+    base: i64,
+) -> Result<Vec<Value>> {
+    let mut results = Vec::new();
+    let single_tag_cases = [
+        json!([{"name": shape_name, "values": ["square"]}]),
+        json!([{"name": app_name, "values": ["red"]}]),
+        json!([{"name": app_name, "values": ["red", "blue"]}]),
+        json!([{"name": app_name, "values": ["red", "blue", "green"]}]),
+        json!([
+            {"name": app_name, "values": ["red", "blue"]},
+            {"name": shape_name, "values": ["square"]}
+        ]),
+        json!([
+            {"name": app_name, "values": ["red", "blue"]},
+            {"name": app_name, "values": ["blue", "red"]}
+        ]),
+    ];
+    for tags in &single_tag_cases {
+        for sort in ["HEIGHT_ASC", "HEIGHT_DESC"] {
+            results.push(
+                query(
+                    schema,
+                    db,
+                    TAG_PAGE_QUERY,
+                    json!({"tags": tags, "sort": sort, "first": 25}),
+                )
+                .await?,
+            );
+        }
+    }
+    for sort in ["HEIGHT_ASC", "HEIGHT_DESC"] {
+        for (tags, recipients, block) in [
+            (
+                json!([
+                    {"name": app_name, "values": ["red", "blue"]},
+                    {"name": shape_name, "values": ["square", "circle"]}
+                ]),
+                json!([recipient, other_recipient]),
+                json!({"min": base, "max": base + 2}),
+            ),
+            (
+                json!([{"name": shape_name, "values": ["square"]}]),
+                json!([recipient]),
+                json!({"min": base, "max": base}),
+            ),
+            (
+                json!([{"name": shape_name, "values": ["square"]}]),
+                json!([recipient, other_recipient]),
+                json!({"min": base + 2, "max": base + 2}),
+            ),
+            (
+                json!([{"name": shape_name, "values": ["square"]}]),
+                json!([recipient]),
+                json!({"min": base + 1, "max": base + 1}),
+            ),
+        ] {
+            results.push(
+                query(
+                    schema,
+                    db,
+                    TAG_COMBINED_QUERY,
+                    json!({
+                        "tags": tags,
+                        "owners": [owner_key],
+                        "recipients": recipients,
+                        "parent": [parent_id],
+                        "block": block,
+                        "sort": sort,
+                        "first": 25
+                    }),
+                )
+                .await?,
+            );
+        }
+    }
+    for sort in ["HEIGHT_ASC", "HEIGHT_DESC"] {
+        let mut cursor = Value::Null;
+        let mut pages = 0;
+        loop {
+            let page = query(
+                schema,
+                db,
+                TAG_PAGE_QUERY,
+                json!({
+                    "tags": [{"name": shape_name, "values": ["square"]}],
+                    "sort": sort,
+                    "first": 1,
+                    "after": cursor
+                }),
+            )
+            .await?;
+            pages += 1;
+            ensure!(pages <= 10, "pagination did not terminate");
+            let connection = &page["transactions"];
+            let done = connection["pageInfo"]["hasNextPage"] == false;
+            if !done {
+                cursor = connection["edges"].as_array().unwrap().last().unwrap()["cursor"].clone();
+            }
+            results.push(page);
+            if done {
+                break;
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[tokio::test]
+#[ignore = "requires ar_io_rust_test; isolated fixture transaction is rolled back"]
+async fn graphql_tag_index_matches_sql_across_tip_and_late_rows() -> Result<()> {
+    let store = BlockStore::connect(&std::env::var("DATABASE_URL")?).await?;
+    ensure!(
+        store
+            .client
+            .query_one("SELECT current_database()", &[])
+            .await?
+            .get::<_, String>(0)
+            == "ar_io_rust_test",
+        "requires dedicated test database"
+    );
+    store.client.batch_execute("BEGIN").await?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos()
+        .to_le_bytes();
+    let owner = crate::sha256(&[&nonce, b"index-owner"]).to_vec();
+    let public_key = [owner.clone(), owner.clone()].concat();
+    let other_owner = crate::sha256(&[&nonce, b"index-other-owner"]).to_vec();
+    let recipient = crate::sha256(&[&nonce, b"index-recipient"]).to_vec();
+    let other_recipient = crate::sha256(&[&nonce, b"index-other-recipient"]).to_vec();
+    store
+        .client
+        .execute(
+            "INSERT INTO public.owners(address,public_key) VALUES($1,$2)",
+            &[&owner, &public_key],
+        )
+        .await?;
+    store
+        .client
+        .execute(
+            "INSERT INTO public.owners(address,public_key) VALUES($1,$1)",
+            &[&other_owner],
+        )
+        .await?;
+    let base: i64 = store
+        .client
+        .query_one(
+            "SELECT coalesce(max(height),0)+1000 FROM public.canonical_blocks",
+            &[],
+        )
+        .await?
+        .get(0);
+    let mut block_hashes = Vec::new();
+    for i in 0..3i64 {
+        let digest = crate::sha256(&[&nonce, &i.to_le_bytes(), b"index-block"]);
+        let hash = [digest.as_slice(), &digest[..16]].concat();
+        store
+            .client
+            .execute(
+                "INSERT INTO public.blocks(height,hash,previous_hash,tx_root,weave_size,timestamp)
+                 VALUES($1,$2,$2,''::bytea,0,1000000)",
+                &[&(base + i), &hash],
+            )
+            .await?;
+        store
+            .client
+            .execute(
+                "INSERT INTO public.canonical_blocks(height,block_hash,metadata_complete)
+                 VALUES($1,$2,true)",
+                &[&(base + i), &hash],
+            )
+            .await?;
+        block_hashes.push(hash);
+    }
+    store
+        .client
+        .execute(
+            "INSERT INTO public.block_index_state(singleton,start_height,imported_through,checkpoint_height,checkpoint_hash,source)
+             VALUES(true,0,$1,$1,$2,'test')
+             ON CONFLICT(singleton) DO UPDATE SET start_height=0,imported_through=$1,
+               checkpoint_height=$1,checkpoint_hash=$2,source='test'",
+            &[&(base + 1), &block_hashes[1]],
+        )
+        .await?;
+
+    let app_name = format!("GraphQL-IdxApp-{}", u128::from_le_bytes(nonce));
+    let shape_name = format!("GraphQL-IdxShape-{}", u128::from_le_bytes(nonce));
+    let specs: Vec<(i16, i64, i32, bool, &[u8], Vec<(&str, &str)>)> = vec![
+        (
+            0,
+            0,
+            0,
+            false,
+            &recipient,
+            vec![(app_name.as_str(), "red"), (shape_name.as_str(), "square")],
+        ),
+        (
+            0,
+            0,
+            1,
+            false,
+            &recipient,
+            vec![(app_name.as_str(), "blue"), (shape_name.as_str(), "square")],
+        ),
+        (
+            1,
+            0,
+            1,
+            false,
+            &other_recipient,
+            vec![(app_name.as_str(), "red"), (shape_name.as_str(), "circle")],
+        ),
+        (
+            1,
+            1,
+            0,
+            true,
+            &recipient,
+            vec![(app_name.as_str(), "blue"), (shape_name.as_str(), "square")],
+        ),
+        (
+            0,
+            1,
+            1,
+            false,
+            &other_recipient,
+            vec![(app_name.as_str(), "red"), (shape_name.as_str(), "square")],
+        ),
+    ];
+    let mut keys = Vec::new();
+    let mut object_ids = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        let (kind, height_offset, position, use_other_owner, target, tags) = spec;
+        let id = crate::sha256(&[&nonce, &[index as u8], b"index-object"]).to_vec();
+        let owner_address = if *use_other_owner {
+            other_owner.clone()
+        } else {
+            owner.clone()
+        };
+        let target = target.to_vec();
+        let key: i64 = store
+            .client
+            .query_one(
+                "INSERT INTO public.objects(id,kind,metadata_complete,signature,anchor,owner_address,target,data_size,content_type,signature_type,quantity,reward,indexed_at)
+                 VALUES($1,$2,true,$1,''::bytea,$3,$4,123,'text/plain',1,1234567890123,1,1000000) RETURNING key",
+                &[&id, kind, &owner_address, &target],
+            )
+            .await?
+            .get(0);
+        keys.push(key);
+        object_ids.push(URL_SAFE_NO_PAD.encode(&id));
+        let location: Option<i64> = if *kind == 1 {
+            let offset = 1000 * i64::try_from(index)?;
+            Some(
+                store
+                    .client
+                    .query_one(
+                        "INSERT INTO public.item_locations(object_key,parent_key,root_key,path,item_offset,item_size,data_offset)
+                         VALUES($1,$2,$2,ARRAY[$3::bigint]::numeric[],$3::bigint,500,100) RETURNING key",
+                        &[&key, &keys[0], &offset],
+                    )
+                    .await?
+                    .get(0),
+            )
+        } else {
+            None
+        };
+        let height = base + height_offset;
+        store
+            .client
+            .execute(
+                "INSERT INTO public.canonical_placements(object_key,block_height,position,kind,id,location_key)
+                 VALUES($1,$2,$3,$4,$5,$6)",
+                &[&key, &height, position, kind, &id, &location],
+            )
+            .await?;
+        insert_object_tags(&store, key, tags).await?;
+    }
+
+    let dir = tempfile::tempdir()?;
+    let paths = TagIndexPaths::new(dir.path().join("ssd"), dir.path().join("hdd"));
+    let build_config = TagIndexBuildConfig {
+        paths: paths.clone(),
+        batch_size: 256,
+        segment_max_docs: 100,
+        hot_segments: 2,
+        delta_compact_threshold: 2,
+    };
+    build_or_catch_up_tag_index(&store.client, &build_config).await?;
+    let manifest = TagIndexManifest::load_or_init(&paths)?;
+    ensure!(
+        manifest.stable_height == base + 1,
+        "unexpected stable height {}",
+        manifest.stable_height
+    );
+    ensure!(
+        manifest.watermark_object_key >= keys[4],
+        "indexed fixture was not covered by the watermark"
+    );
+
+    let tip_offset: i64 = 2;
+    let tip_id = crate::sha256(&[&nonce, b"index-tip"]).to_vec();
+    let tip_key: i64 = store
+        .client
+        .query_one(
+            "INSERT INTO public.objects(id,kind,metadata_complete,signature,anchor,owner_address,target,data_size,content_type,signature_type,quantity,reward,indexed_at)
+             VALUES($1,0,true,$1,''::bytea,$2,$3,123,'text/plain',1,1234567890123,1,1000000) RETURNING key",
+            &[&tip_id, &owner, &recipient],
+        )
+        .await?
+        .get(0);
+    store
+        .client
+        .execute(
+            "INSERT INTO public.canonical_placements(object_key,block_height,position,kind,id,location_key)
+             VALUES($1,$2,0,0,$3,NULL)",
+            &[&tip_key, &(base + tip_offset), &tip_id],
+        )
+        .await?;
+    insert_object_tags(
+        &store,
+        tip_key,
+        &[(app_name.as_str(), "red"), (shape_name.as_str(), "square")],
+    )
+    .await?;
+
+    let late_id = crate::sha256(&[&nonce, b"index-late"]).to_vec();
+    let late_key: i64 = store
+        .client
+        .query_one(
+            "INSERT INTO public.objects(id,kind,metadata_complete,signature,anchor,owner_address,target,data_size,content_type,signature_type,quantity,reward,indexed_at)
+             VALUES($1,0,true,$1,''::bytea,$2,$3,123,'text/plain',1,1234567890123,1,1000000) RETURNING key",
+            &[&late_id, &owner, &recipient],
+        )
+        .await?
+        .get(0);
+    store
+        .client
+        .execute(
+            "INSERT INTO public.canonical_placements(object_key,block_height,position,kind,id,location_key)
+             VALUES($1,$2,2,0,$3,NULL)",
+            &[&late_key, &base, &late_id],
+        )
+        .await?;
+    insert_object_tags(
+        &store,
+        late_key,
+        &[(app_name.as_str(), "blue"), (shape_name.as_str(), "square")],
+    )
+    .await?;
+    ensure!(
+        tip_key > manifest.watermark_object_key && late_key > manifest.watermark_object_key,
+        "tip or late object did not exceed the watermark"
+    );
+
+    store
+        .client
+        .execute(
+            "UPDATE public.objects SET metadata_complete=false WHERE key=$1",
+            &[&keys[4]],
+        )
+        .await?;
+    store
+        .client
+        .execute(
+            "UPDATE public.blocks SET timestamp=NULL WHERE height=$1",
+            &[&(base + 1)],
+        )
+        .await?;
+
+    let handle = Arc::new(TagIndexHandle::new(paths.clone()));
+    let mut db = Arc::new(RequestDb {
+        source: None,
+        tag_search_enabled: true,
+        filter_indexes_enabled: false,
+        tag_index: None,
+        connection: Mutex::new(Some(store)),
+        remaining_bytes: AtomicUsize::new(MAX_RESULT_BYTES),
+    });
+    let schema = schema();
+    let owner_key = URL_SAFE_NO_PAD.encode(&public_key);
+    let recipient_b64 = URL_SAFE_NO_PAD.encode(&recipient);
+    let other_recipient_b64 = URL_SAFE_NO_PAD.encode(&other_recipient);
+    let sql_results = run_tag_index_parity_suite(
+        &schema,
+        &db,
+        &app_name,
+        &shape_name,
+        &owner_key,
+        &recipient_b64,
+        &other_recipient_b64,
+        &object_ids[0],
+        base,
+    )
+    .await?;
+    Arc::get_mut(&mut db).unwrap().tag_index = Some(handle);
+    let index_results = run_tag_index_parity_suite(
+        &schema,
+        &db,
+        &app_name,
+        &shape_name,
+        &owner_key,
+        &recipient_b64,
+        &other_recipient_b64,
+        &object_ids[0],
+        base,
+    )
+    .await?;
+    ensure!(
+        sql_results == index_results,
+        "tag index GraphQL results differ from SQL path:\nsql={sql_results:#?}\nindex={index_results:#?}"
+    );
+
+    let tip_id = URL_SAFE_NO_PAD.encode(&tip_id);
+    let late_id = URL_SAFE_NO_PAD.encode(&late_id);
+    let shape_page = query(
+        &schema,
+        &db,
+        TAG_PAGE_QUERY,
+        json!({
+            "tags": [{"name": shape_name, "values": ["square"]}],
+            "sort": "HEIGHT_ASC",
+            "first": 100
+        }),
+    )
+    .await?;
+    ensure!(
+        ids(&shape_page["transactions"])
+            == vec![
+                object_ids[0].clone(),
+                object_ids[1].clone(),
+                late_id.clone(),
+                tip_id.clone()
+            ],
+        "expected indexed, tip, and late objects in merged order"
+    );
+    let red_page = query(
+        &schema,
+        &db,
+        TAG_PAGE_QUERY,
+        json!({
+            "tags": [{"name": app_name, "values": ["red"]}],
+            "sort": "HEIGHT_ASC",
+            "first": 100
+        }),
+    )
+    .await?;
+    ensure!(
+        ids(&red_page["transactions"])
+            == vec![object_ids[0].clone(), object_ids[2].clone(), tip_id.clone()],
+        "expected indexed bundle item and tip object in merged order"
+    );
+
+    db.store()
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .client
+        .batch_execute("ROLLBACK")
+        .await?;
     Ok(())
 }
