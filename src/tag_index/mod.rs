@@ -1,9 +1,15 @@
 mod bloom;
+mod builder;
+mod compact;
 mod manifest;
 mod query;
 mod segment;
 
 pub use bloom::BloomFilter;
+pub use builder::{
+    TagIndexBuildConfig, TagIndexBuildReport, build_or_catch_up_tag_index, decode_tag_refs,
+};
+pub use compact::{CompactionReport, compact_segments};
 pub use manifest::{SegmentMeta, SegmentTier, StorageTier, TagIndexManifest, TagIndexPaths};
 pub use query::{TagCursor, TagFilterGroup, TagIndex, TagMatch, TagQuery, TagSortOrder};
 pub use segment::{

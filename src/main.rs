@@ -6,7 +6,7 @@ use ar_io_gateway::{
     server::{self, ServerConfig},
 };
 
-const USAGE: &str = "usage: ar-io-gateway serve\n       ar-io-gateway prepare-graphql-index\n       ar-io-gateway prepare-packed-tags\n       ar-io-gateway cache-cleanup\n       ar-io-gateway diagnose <url|arns-name|id>\n       ar-io-gateway <fetch|fetch-bundled> <id> <output-file>";
+const USAGE: &str = "usage: ar-io-gateway serve\n       ar-io-gateway prepare-graphql-index\n       ar-io-gateway prepare-packed-tags\n       ar-io-gateway build-tag-index\n       ar-io-gateway cache-cleanup\n       ar-io-gateway diagnose <url|arns-name|id>\n       ar-io-gateway <fetch|fetch-bundled> <id> <output-file>";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -17,13 +17,36 @@ async fn main() -> Result<()> {
     if command == "cache-cleanup" && args.len() != 0 {
         bail!("{USAGE}");
     }
-    if command == "prepare-graphql-index" || command == "prepare-packed-tags" {
+    if command == "prepare-graphql-index"
+        || command == "prepare-packed-tags"
+        || command == "build-tag-index"
+    {
         if args.next().is_some() {
             bail!("{USAGE}");
         }
         let url = env::var("DATABASE_URL").context("DATABASE_URL is required")?;
+        let config = if command == "build-tag-index" {
+            Some(ar_io_gateway::tag_index::TagIndexBuildConfig::from_env()?)
+        } else {
+            None
+        };
         let mut store = ar_io_gateway::database::BlockStore::connect(&url).await?;
-        if command == "prepare-packed-tags" {
+        if let Some(config) = config {
+            let report = store.build_tag_index(&config).await?;
+            println!(
+                "tag index: watermark {} (high {}), stable_height {}, scanned {}, indexed {}, untagged {}, segments +{}, compactions {}, compacted {}, demoted {}",
+                report.watermark_object_key,
+                report.high_object_key,
+                report.stable_height,
+                report.scanned_rows,
+                report.indexed_docs,
+                report.skipped_untagged,
+                report.written_segments,
+                report.compactions,
+                report.compacted_segments,
+                report.demoted_segments,
+            );
+        } else if command == "prepare-packed-tags" {
             store.prepare_packed_tags().await?;
         } else {
             store.prepare_graphql_indexes().await?;

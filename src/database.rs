@@ -840,6 +840,10 @@ impl BlockStore {
         self.tag_cache.stats()
     }
 
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
     pub(crate) async fn cache_maintenance_connection(&self) -> Result<Self> {
         let store = self.reconnect().await?;
         store

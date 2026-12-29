@@ -501,6 +501,29 @@ impl TermsReader {
         }
         Ok(None)
     }
+
+    fn read_all(&self) -> Result<Vec<TermEntry>> {
+        let record_bytes = usize::try_from(self.term_count)
+            .ok()
+            .and_then(|count| count.checked_mul(TERM_RECORD_LEN))
+            .context("terms file size overflow")?;
+        let mut buffer = vec![0u8; record_bytes];
+        if !buffer.is_empty() {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| anyhow!("terms reader lock poisoned"))?;
+            file.seek(SeekFrom::Start(TERMS_HEADER_LEN as u64))
+                .context("cannot seek terms file")?;
+            file.read_exact(&mut buffer)
+                .context("cannot read terms file")?;
+        }
+        buffer
+            .chunks_exact(TERM_RECORD_LEN)
+            .map(parse_term_record)
+            .collect()
+    }
 }
 
 fn parse_term_record(record: &[u8]) -> Result<TermEntry> {
@@ -851,6 +874,19 @@ impl DocsReader {
         Ok(records)
     }
 
+    fn read_all(&self) -> Result<Vec<DocRecord>> {
+        let mut out =
+            Vec::with_capacity(usize::try_from(self.doc_count).context("document count overflow")?);
+        for block_index in 0..self.blocks.len() {
+            out.extend(self.decode_block(block_index)?);
+        }
+        ensure!(
+            u64::try_from(out.len()).context("document count overflow")? == self.doc_count,
+            "docs document count mismatch"
+        );
+        Ok(out)
+    }
+
     fn lower_bound(&self, key: PlacementKey) -> Result<u64> {
         if self.blocks.is_empty() {
             return Ok(0);
@@ -1012,6 +1048,49 @@ impl SegmentReader {
 
     pub fn read_docs(&self, doc_ids: &[u64]) -> Result<Vec<DocRecord>> {
         self.docs_reader()?.read_docs(doc_ids)
+    }
+
+    pub fn read_all_docs_with_tags(&self) -> Result<Vec<SegmentDoc>> {
+        let records = self.docs_reader()?.read_all()?;
+        let doc_count = u64::try_from(records.len()).context("segment document count overflow")?;
+        ensure!(
+            doc_count == self.meta.doc_count,
+            "segment document count mismatch"
+        );
+        let mut tags: Vec<Vec<(i64, i64)>> = vec![Vec::new(); records.len()];
+        let terms = self.terms_reader()?.read_all()?;
+        ensure!(
+            u64::try_from(terms.len()).context("term count overflow")? == self.meta.term_count,
+            "segment term count mismatch"
+        );
+        let range = DocRange::new(0, doc_count);
+        for entry in &terms {
+            let postings = self.read_postings_range(entry, range, false)?;
+            ensure!(
+                u64::from(entry.doc_freq)
+                    == u64::try_from(postings.len()).context("posting count overflow")?,
+                "posting count mismatch"
+            );
+            for doc_id in postings {
+                let index = usize::try_from(doc_id).context("document id overflow")?;
+                let doc_tags = tags
+                    .get_mut(index)
+                    .context("posting document out of range")?;
+                doc_tags.push((entry.name_key, entry.value_key));
+            }
+        }
+        Ok(records
+            .into_iter()
+            .zip(tags)
+            .map(|(record, tags)| SegmentDoc {
+                object_key: record.object_key,
+                block_height: record.block_height,
+                position: record.position,
+                kind: record.kind,
+                id: record.id,
+                tags,
+            })
+            .collect())
     }
 
     pub fn lower_bound(&self, key: PlacementKey) -> Result<u64> {
