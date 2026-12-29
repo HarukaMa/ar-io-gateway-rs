@@ -33,6 +33,8 @@ use crate::tag_index::{
 
 const MAX_PAGE: usize = 1000;
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 100 * 1024;
+const MAX_BATCH_SIZE: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 type Schema = async_graphql::Schema<QueryRoot, EmptyMutation, EmptySubscription>;
 type GqlResult<T> = async_graphql::Result<T>;
@@ -74,7 +76,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(
     });
     Ok(Router::new()
         .route("/graphql", get(get_query).post(post_query))
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(|request, next: Next| async move {
             let mut response = next.run(request).await;
             response
@@ -105,7 +107,7 @@ async fn get_query(
     State(service): State<Arc<Service>>,
     QueryParams(input): QueryParams<GetQuery>,
 ) -> Response {
-    if input.query.len() + input.variables.as_ref().map_or(0, String::len) > 64 * 1024 {
+    if input.query.len() + input.variables.as_ref().map_or(0, String::len) > MAX_BODY_BYTES {
         return failure(
             StatusCode::PAYLOAD_TOO_LARGE,
             "GraphQL request exceeds size limit",
@@ -127,12 +129,20 @@ async fn get_query(
     execute(service, request).await
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PostBody {
+    Single(async_graphql::Request),
+    Batch(Vec<async_graphql::Request>),
+}
+
 async fn post_query(
     State(service): State<Arc<Service>>,
-    input: Result<Json<async_graphql::Request>, axum::extract::rejection::JsonRejection>,
+    input: Result<Json<PostBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     match input {
-        Ok(Json(request)) => execute(service, request).await,
+        Ok(Json(PostBody::Single(request))) => execute(service, request).await,
+        Ok(Json(PostBody::Batch(requests))) => execute_batch(service, requests).await,
         Err(error) => failure(
             if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -159,14 +169,7 @@ async fn execute(service: Arc<Service>, request: async_graphql::Request) -> Resp
             "GraphQL request capacity exhausted",
         );
     };
-    let db = Arc::new(RequestDb {
-        source: service.source.clone(),
-        tag_search_enabled: service.tag_search_enabled,
-        filter_indexes_enabled: service.filter_indexes_enabled,
-        tag_index: service.tag_index.clone(),
-        connection: Mutex::new(None),
-        remaining_bytes: AtomicUsize::new(MAX_RESULT_BYTES),
-    });
+    let db = Arc::new(RequestDb::from_service(&service));
     match tokio::time::timeout(REQUEST_TIMEOUT, service.schema.execute(request.data(db))).await {
         Ok(response) => {
             let status = if !response.errors.is_empty()
@@ -182,6 +185,34 @@ async fn execute(service: Arc<Service>, request: async_graphql::Request) -> Resp
     }
 }
 
+async fn execute_batch(service: Arc<Service>, requests: Vec<async_graphql::Request>) -> Response {
+    if requests.is_empty() {
+        return failure(StatusCode::BAD_REQUEST, "GraphQL batch must not be empty");
+    }
+    if requests.len() > MAX_BATCH_SIZE {
+        return failure(StatusCode::BAD_REQUEST, "GraphQL batch exceeds limit");
+    }
+    let Ok(_permit) = service.permits.try_acquire() else {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GraphQL request capacity exhausted",
+        );
+    };
+    let db = Arc::new(RequestDb::from_service(&service));
+    let responses = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let mut responses = Vec::with_capacity(requests.len());
+        for request in requests {
+            responses.push(service.schema.execute(request.data(db.clone())).await);
+        }
+        responses
+    })
+    .await;
+    match responses {
+        Ok(responses) => (StatusCode::OK, Json(responses)).into_response(),
+        Err(_) => failure(StatusCode::GATEWAY_TIMEOUT, "GraphQL request timed out"),
+    }
+}
+
 struct RequestDb {
     source: Option<Arc<BlockStore>>,
     tag_search_enabled: bool,
@@ -192,6 +223,16 @@ struct RequestDb {
 }
 
 impl RequestDb {
+    fn from_service(service: &Service) -> Self {
+        Self {
+            source: service.source.clone(),
+            tag_search_enabled: service.tag_search_enabled,
+            filter_indexes_enabled: service.filter_indexes_enabled,
+            tag_index: service.tag_index.clone(),
+            connection: Mutex::new(None),
+            remaining_bytes: AtomicUsize::new(MAX_RESULT_BYTES),
+        }
+    }
     fn consume(&self, bytes: usize) -> GqlResult<()> {
         self.remaining_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -346,15 +387,18 @@ struct Owner {
     address: String,
     key: Option<String>,
 }
+impl Owner {
+    fn key_value(&self) -> &str {
+        self.key.as_deref().unwrap_or("<not-found>")
+    }
+}
 #[Object]
 impl Owner {
     async fn address(&self) -> &str {
         &self.address
     }
-    async fn key(&self) -> GqlResult<&str> {
-        self.key
-            .as_deref()
-            .ok_or_else(|| async_graphql::Error::new("Owner public key is not indexed"))
+    async fn key(&self) -> &str {
+        self.key_value()
     }
 }
 #[derive(SimpleObject)]
@@ -394,7 +438,7 @@ impl QueryRoot {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[graphql(complexity = "first.unwrap_or(10).clamp(0, 1000) as usize * child_complexity + 1")]
+    #[graphql(complexity = "first.unwrap_or(10).clamp(1, 1000) as usize * child_complexity + 1")]
     async fn transactions(
         &self,
         ctx: &Context<'_>,
@@ -423,7 +467,7 @@ impl QueryRoot {
                 tags: tags.unwrap_or_default(),
                 bundled_in,
                 block: block.unwrap_or_default(),
-                first: page_size(first)?,
+                first: page_size(first),
                 after,
                 sort: sort.unwrap_or_default(),
             },
@@ -449,7 +493,7 @@ impl QueryRoot {
         Ok(page.edges.into_iter().next().map(|edge| edge.node))
     }
 
-    #[graphql(complexity = "first.unwrap_or(10).clamp(0, 1000) as usize * child_complexity + 1")]
+    #[graphql(complexity = "first.unwrap_or(10).clamp(1, 1000) as usize * child_complexity + 1")]
     async fn blocks(
         &self,
         ctx: &Context<'_>,
@@ -463,7 +507,7 @@ impl QueryRoot {
             ctx,
             ids.unwrap_or_default(),
             height.unwrap_or_default(),
-            page_size(first)?,
+            page_size(first),
             after,
             sort.unwrap_or_default(),
         )
@@ -471,12 +515,8 @@ impl QueryRoot {
     }
 }
 
-fn page_size(first: Option<i32>) -> GqlResult<usize> {
-    let first = first.unwrap_or(10);
-    if first < 0 {
-        return Err("first must be non-negative".into());
-    }
-    Ok((first as usize).min(MAX_PAGE))
+fn page_size(first: Option<i32>) -> usize {
+    (first.unwrap_or(10).max(1) as usize).min(MAX_PAGE)
 }
 
 #[derive(Default)]

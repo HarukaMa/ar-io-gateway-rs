@@ -47,7 +47,7 @@ async fn graphql_http_responses_disable_caching_on_success_and_errors() {
         (
             client
                 .post(&url)
-                .json(&json!({"query": " ".repeat(64 * 1024)})),
+                .json(&json!({"query": " ".repeat(MAX_BODY_BYTES)})),
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
@@ -59,6 +59,89 @@ async fn graphql_http_responses_disable_caching_on_success_and_errors() {
         assert_eq!(response.status(), status);
         assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
     }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn graphql_http_accepts_batches_within_limits() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+    let app = router::<()>(None).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .post(&url)
+        .json(&json!([
+            {"query": "{ first: __typename }"},
+            {"query": "{ second: __typename }"}
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let body: Value = response.json().await.unwrap();
+    let responses = body.as_array().unwrap();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0]["data"]["first"], "Query");
+    assert_eq!(responses[1]["data"]["second"], "Query");
+
+    let response = client
+        .post(&url)
+        .json(&json!([
+            {"query": "{ unknownField }"},
+            {"query": "{ __typename }"}
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let responses = body.as_array().unwrap();
+    assert_eq!(responses.len(), 2);
+    assert!(!responses[0]["errors"].as_array().unwrap().is_empty());
+    assert_eq!(responses[1]["data"]["__typename"], "Query");
+
+    let response = client.post(&url).json(&json!([])).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+
+    let oversized = vec![json!({"query": "{ __typename }"}); MAX_BATCH_SIZE + 1];
+    let response = client.post(&url).json(&oversized).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn graphql_http_accepts_bodies_up_to_100_kib() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+    let app = router::<()>(None).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .post(&url)
+        .json(&json!({"query": format!("{{ __typename }}{}", " ".repeat(70 * 1024))}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client
+        .post(&url)
+        .json(&json!({"query": format!("{{ __typename }}{}", " ".repeat(100 * 1024))}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     server.abort();
     let _ = server.await;
 }
@@ -103,6 +186,31 @@ fn amounts_preserve_precision_beyond_float_and_integer_ranges() {
     );
 }
 
+#[test]
+fn page_size_clamps_non_positive_and_large_values() {
+    assert_eq!(page_size(None), 10);
+    assert_eq!(page_size(Some(i32::MIN)), 1);
+    assert_eq!(page_size(Some(-1)), 1);
+    assert_eq!(page_size(Some(0)), 1);
+    assert_eq!(page_size(Some(1)), 1);
+    assert_eq!(page_size(Some(MAX_PAGE as i32)), MAX_PAGE);
+    assert_eq!(page_size(Some(i32::MAX)), MAX_PAGE);
+}
+
+#[test]
+fn owner_key_falls_back_when_public_key_is_missing() {
+    let missing = Owner {
+        address: "address".into(),
+        key: None,
+    };
+    assert_eq!(missing.key_value(), "<not-found>");
+    let indexed = Owner {
+        address: "address".into(),
+        key: Some("key".into()),
+    };
+    assert_eq!(indexed.key_value(), "key");
+}
+
 #[tokio::test]
 async fn graphql_validation_rejects_unsupported_operations_and_abuse() {
     let schema = schema();
@@ -115,10 +223,6 @@ async fn graphql_validation_rejects_unsupported_operations_and_abuse() {
         (
             "subscription { transactions { edges { cursor } } }",
             "subscription",
-        ),
-        (
-            "{ transactions(first: -1) { edges { cursor } } }",
-            "non-negative",
         ),
         (
             "{ transactions(after: \"bad!\") { edges { cursor } } }",

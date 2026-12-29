@@ -133,6 +133,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "029_graphql_prepare_cursor",
         include_str!("../migrations/029_graphql_prepare_cursor.sql"),
     ),
+    (
+        "030_owners_public_key_index",
+        include_str!("../migrations/030_owners_public_key_index.sql"),
+    ),
 ];
 const METADATA_BATCH_SIZE: usize = 256;
 pub(crate) const MAX_BUNDLE_BATCH_SIZE: usize = 4096;
